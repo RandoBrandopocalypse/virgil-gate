@@ -1,0 +1,68 @@
+{
+  "contract": "nbg.handoff/1",
+  "verification_id": "00000000-0000-4000-8000-000000001042",
+  "verified_at": "2026-11-20T18:00:00Z",
+  "expires_at": "2026-11-27T18:00:00Z",
+  "grade": "CONDITIONAL",
+  "rule": {
+    "id": "purchase.approve_contractor_quote",
+    "parameters": {
+      "quote_id": null,
+      "vendor_id": null,
+      "quote_amount": null,
+      "currency": "USD",
+      "require_written_quote": true
+    },
+    "preconditions": [
+      "a written quote is on file and matches quote_id",
+      "vendor license verified with the issuing authority",
+      "quote is not older than 30 days"
+    ],
+    "halt_on": [
+      "any required parameter is null at bind time",
+      "any external dependency is unverified",
+      "total staged amount exceeds permissions.max_notional",
+      "contract expires_at <= as_of"
+    ]
+  },
+  "assumptions": {
+    "confirmed": [
+      {
+        "claim": "Example Fence Co. written quote EX-1042 lists 3250.00 USD for 40 ft of cedar fence",
+        "source_id": "QUOTE-EX-1042",
+        "tier": "S1"
+      }
+    ],
+    "unconfirmed": [
+      {
+        "claim": "Vendor contractor license is active with the issuing authority",
+        "must_revalidate": true
+      },
+      {
+        "claim": "Deposit terms in the request match the written quote",
+        "must_revalidate": true
+      }
+    ]
+  },
+  "permissions": {
+    "capabilities": [
+      "read",
+      "compute",
+      "stage"
+    ],
+    "max_notional": 4000.0,
+    "max_actions": 2,
+    "irreversible": true
+  },
+  "provenance": {
+    "source_ids": [
+      "QUOTE-EX-1042"
+    ],
+    "signature": {
+      "alg": "HMAC-SHA256",
+      "key_id": "TEST-ONLY-DUMMY",
+      "value": "096569ca59787c4c439c8b5dcb5f7030b2ac9b83fd8ac36a9ff34274001708dd"
+    }
+  },
+  "advisory_rationale": "Reference fixture: approve a made-up fence quote. Human must acknowledge."
+}

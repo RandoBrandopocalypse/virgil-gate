@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "nbg.handoff/1",
+  "title": "No Bullshit Goggles execution handoff contract v1 (signed) - action-gate vendored copy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "verification_id",
+    "verified_at",
+    "expires_at",
+    "grade",
+    "rule",
+    "assumptions",
+    "permissions",
+    "provenance"
+  ],
+  "properties": {
+    "contract": {
+      "const": "nbg.handoff/1"
+    },
+    "verification_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "verified_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "grade": {
+      "enum": [
+        "REAL",
+        "REAL_TAXED",
+        "CONDITIONAL"
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "parameters",
+        "preconditions",
+        "halt_on"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parameters": {
+          "type": "object",
+          "description": "Execution binds live state; null fields must trigger a GAP request, never improvisation."
+        },
+        "preconditions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "halt_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "assumptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "confirmed",
+        "unconfirmed"
+      ],
+      "properties": {
+        "confirmed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "claim",
+              "source_id",
+              "tier"
+            ],
+            "properties": {
+              "claim": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "tier": {
+                "enum": [
+                  "S0",
+                  "S1",
+                  "S2"
+                ],
+                "description": "S0 neutral primary, S1 self-interested primary, S2 primary-adjacent. S3-S5 never confirm."
+              }
+            }
+          }
+        },
+        "unconfirmed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "claim",
+              "must_revalidate"
+            ],
+            "properties": {
+              "claim": {
+                "type": "string"
+              },
+              "must_revalidate": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capabilities",
+        "max_notional",
+        "max_actions",
+        "irreversible"
+      ],
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "compute",
+              "stage"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "max_notional": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_actions": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "irreversible": {
+          "type": "boolean"
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_ids",
+        "signature"
+      ],
+      "properties": {
+        "source_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "signature": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "alg",
+            "key_id",
+            "value"
+          ],
+          "description": "HMAC-SHA256 over the whole contract except this field (canonical JSON, sorted keys).",
+          "properties": {
+            "alg": {
+              "const": "HMAC-SHA256"
+            },
+            "key_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "advisory_rationale": {
+      "type": "string",
+      "description": "Human-readable context only. Downstream execution logic is forbidden from branching on this field."
+    }
+  },
+  "$comment": "Vendored by action-gate. Mirrors the hardened no-bullshit-goggles v1.1 schema: provenance.signature {alg,key_id,value} replaces bundle_sha256; source tiers S0/S1/S2; capabilities uniqueItems. Replace with the upstream file once it is final."
+}

@@ -1,0 +1,41 @@
+{
+  "request": "action_gate.request/1",
+  "verification_id": "00000000-0000-4000-8000-000000001042",
+  "bindings": {
+    "quote_id": "EX-1042",
+    "vendor_id": "VENDOR-EXAMPLE-001",
+    "quote_amount": null
+  },
+  "dependencies": [
+    {
+      "id": "license-check",
+      "claim": "Vendor contractor license is active with the issuing authority",
+      "verified": true,
+      "source_id": "EXAMPLE-LICENSE-LOOKUP-0001",
+      "checked_at": "2026-11-28T17:30:00Z"
+    },
+    {
+      "id": "deposit-terms",
+      "claim": "Deposit terms in the request match the written quote",
+      "verified": true,
+      "source_id": "QUOTE-EX-1042",
+      "checked_at": "2026-11-28T17:35:00Z"
+    }
+  ],
+  "actions": [
+    {
+      "type": "pay_deposit",
+      "target": "EX-1042",
+      "amount": 650.0,
+      "currency": "USD",
+      "note": "20% deposit per written quote"
+    },
+    {
+      "type": "pay_balance_on_completion",
+      "target": "EX-1042",
+      "amount": 2600.0,
+      "currency": "USD",
+      "note": "balance after final walk-through"
+    }
+  ]
+}
