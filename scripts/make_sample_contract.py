@@ -53,7 +53,8 @@ def main(argv=None) -> int:
             return 4
         key = text.encode("utf-8")
     contract = sign(contract_body(now=iso_z(now), ttl=ttl), key)
-    Path(a.out).write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
+    with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(contract, indent=2) + "\n")
     print(json.dumps({"wrote": a.out, "verified_at": contract["verified_at"], "expires_at": contract["expires_at"]}))
     return 0
 
