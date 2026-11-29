@@ -8,8 +8,8 @@ from unittest import mock
 
 from tests.helpers import AS_OF, KEY, fx
 
-from action_gate import contract_adapter
-from action_gate.gate import stage
+from virgil_gate import contract_adapter
+from virgil_gate.gate import stage
 
 OLD_STYLE = '''
 def validate_contract(data, agent_tools=None):
@@ -19,7 +19,7 @@ def validate_contract(data, agent_tools=None):
 '''
 
 HARDENED_DELEGATE = '''
-from action_gate.reference_validator import validate_contract as _ref
+from virgil_gate.reference_validator import validate_contract as _ref
 
 def validate_contract(data, agent_tools=None, *, key=None, now=None, schema=None):
     return _ref(data, agent_tools, key=key, now=now)
@@ -93,7 +93,7 @@ def validate_contract(data, agent_tools=None, *, key=None, now=None):
         self.assertEqual(res["code"], "KEY_MISSING")
 
     def test_missing_upstream_file(self):
-        with mock.patch.dict(os.environ, {contract_adapter.ENV_UPSTREAM: "/nonexistent-nbg"}):
+        with mock.patch.dict(os.environ, {contract_adapter.ENV_UPSTREAM: "/nonexistent-source-check"}):
             res = stage(fx("contract.valid.json"), fx("request.valid.json"), as_of=AS_OF, hmac_key=KEY)
         self.assertEqual(res["code"], "VALIDATOR_UNAVAILABLE")
 

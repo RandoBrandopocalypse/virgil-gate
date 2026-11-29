@@ -13,9 +13,9 @@ from unittest import mock
 
 from tests.helpers import FIXTURE_AS_OF, FIXTURE_DIR, KEY, ROOT
 
-from action_gate import cli
+from virgil_gate import cli
 
-ENV = {"ACTION_GATE_HMAC_KEY": KEY.decode()}  # TEST-ONLY dummy key
+ENV = {"VIRGIL_GATE_HMAC_KEY": KEY.decode()}  # TEST-ONLY dummy key
 
 
 def call(*args, env=ENV):
@@ -49,7 +49,7 @@ class ExitCodes(unittest.TestCase):
 
     def test_no_key_env_refuses(self):
         code, out = call(*stage_args("contract.valid.json", "request.valid.json", "--as-of", FIXTURE_AS_OF,
-                                     "--key-env", "ACTION_GATE_TEST_UNSET_KEY_VAR"))
+                                     "--key-env", "VIRGIL_GATE_TEST_UNSET_KEY_VAR"))
         self.assertEqual(code, 3)
         self.assertEqual(json.loads(out)["code"], "KEY_MISSING")
 
@@ -142,7 +142,7 @@ class InputErrors(unittest.TestCase):
 
     def test_module_entrypoint(self):
         env = dict(os.environ, **ENV)
-        p = subprocess.run([sys.executable, "-m", "action_gate", *stage_args("contract.valid.json",
+        p = subprocess.run([sys.executable, "-m", "virgil_gate", *stage_args("contract.valid.json",
                             "request.valid.json", "--as-of", FIXTURE_AS_OF, "--compact")],
                            cwd=ROOT, env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -161,7 +161,7 @@ class SampleContractScript(unittest.TestCase):
         self.assertEqual(c["expires_at"], "2026-12-05T18:00:00Z")
 
     def test_requires_key_or_explicit_test_key(self):
-        env = {k: v for k, v in os.environ.items() if k != "ACTION_GATE_HMAC_KEY"}
+        env = {k: v for k, v in os.environ.items() if k != "VIRGIL_GATE_HMAC_KEY"}
         with tempfile.TemporaryDirectory() as d:
             p = subprocess.run([sys.executable, str(ROOT / "scripts" / "make_sample_contract.py"),
                                 "--out", str(Path(d) / "c.json")], env=env, capture_output=True, text=True)

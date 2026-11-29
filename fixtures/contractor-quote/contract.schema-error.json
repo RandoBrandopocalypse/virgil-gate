@@ -1,5 +1,5 @@
 {
-  "contract": "nbg.handoff/1",
+  "contract": "source-check.handoff/1",
   "verification_id": "00000000-0000-4000-8000-000000001042",
   "verified_at": "2026-11-28T18:00:00Z",
   "expires_at": "2026-12-05T18:00:00Z",
@@ -61,7 +61,7 @@
     "signature": {
       "alg": "HMAC-SHA256",
       "key_id": "TEST-ONLY-DUMMY",
-      "value": "a24380a1b26d41b00a0c6efcfd027a0c2bf83b4e1e7c0ddc8ca241bfbab0a2f4"
+      "value": "7afa26b65873df8cf08acd6b7647515216bc13a6c5a20a455a61bc7852a336ea"
     }
   },
   "advisory_rationale": "Reference fixture: approve a made-up fence quote. Human must acknowledge."

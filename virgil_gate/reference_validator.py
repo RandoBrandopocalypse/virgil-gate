@@ -1,6 +1,6 @@
-"""Bundled reference copy of the HARDENED no-bullshit-goggles contract_validate interface.
+"""Bundled reference copy of the HARDENED source-check contract_validate interface.
 
-It matches the hardened validator in no-bullshit-goggles v1.1
+It matches the hardened validator in source-check v1.1
 (scripts/contract_validate.py, Nov 28 2026): same signature, same report keys, same error
 codes, same canonical JSON, so contracts signed by either one verify in the other.
 
@@ -12,7 +12,7 @@ Order of checks (first failure wins): schema -> HMAC signature over the ENTIRE c
 -> time window against `now` (the caller's --as-of) -> capability intersection.
 
 Unlike upstream, this copy never reads a key file: key=None is NO_KEY (fail closed).
-Set ACTION_GATE_NBG_SCRIPTS to use the upstream file instead (see contract_adapter.py).
+Set VIRGIL_GATE_SOURCE_CHECK_SCRIPTS to use the upstream file instead (see contract_adapter.py).
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_PATH = Path(__file__).with_name("schemas") / "nbg.handoff.v1.schema.json"
+SCHEMA_PATH = Path(__file__).with_name("schemas") / "source-check.handoff.v1.schema.json"
 SIG_ALG = "HMAC-SHA256"
 CLOCK_SKEW_SECONDS = 300
 

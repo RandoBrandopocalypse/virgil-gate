@@ -12,7 +12,7 @@ from datetime import timedelta
 from .canonical import iso_z, parse_aware_utc
 from .reference_validator import sign_contract
 
-TEST_ONLY_DUMMY_HMAC_KEY = b"TEST-ONLY-DUMMY-KEY-not-a-secret-action-gate-fixtures"
+TEST_ONLY_DUMMY_HMAC_KEY = b"TEST-ONLY-DUMMY-KEY-not-a-secret-virgil-gate-fixtures"
 FIXTURE_NOW = "2026-11-28T18:00:00Z"   # when the fixture contract was "verified"
 FIXTURE_AS_OF = "2026-11-29T00:00:00Z"  # the --as-of the tests and examples use
 
@@ -25,7 +25,7 @@ UNCONFIRMED = [
 def contract_body(now: str = FIXTURE_NOW, ttl: timedelta = timedelta(days=7)) -> dict:
     verified = parse_aware_utc(now, "now")
     return {
-        "contract": "nbg.handoff/1",
+        "contract": "source-check.handoff/1",
         "verification_id": "00000000-0000-4000-8000-000000001042",
         "verified_at": iso_z(verified),
         "expires_at": iso_z(verified + ttl),
@@ -78,7 +78,7 @@ def sign(contract: dict, key: bytes = TEST_ONLY_DUMMY_HMAC_KEY) -> dict:
 
 def request_body() -> dict:
     return {
-        "request": "action_gate.request/1",
+        "request": "virgil_gate.request/1",
         "verification_id": "00000000-0000-4000-8000-000000001042",
         "bindings": {"quote_id": "EX-1042", "vendor_id": "VENDOR-EXAMPLE-001", "quote_amount": 3250.00},
         "dependencies": [

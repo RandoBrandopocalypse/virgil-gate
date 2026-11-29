@@ -1,4 +1,4 @@
-"""Command line: python -m action_gate stage --contract C.json --request R.json [--as-of ISO]
+"""Command line: python -m virgil_gate stage --contract C.json --request R.json [--as-of ISO]
 
 Exit codes:
   0  STAGED        plan staged for human review (nothing executed)
@@ -20,7 +20,7 @@ from .gate import GAP_REQUIRED, REFUSED, STAGED, stage
 
 EXIT = {STAGED: 0, GAP_REQUIRED: 2, REFUSED: 3}
 EXIT_INPUT_ERROR = 4
-DEFAULT_KEY_ENV = "ACTION_GATE_HMAC_KEY"
+DEFAULT_KEY_ENV = "VIRGIL_GATE_HMAC_KEY"
 
 
 def _utcnow() -> datetime:
@@ -39,11 +39,11 @@ class _Parser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = _Parser(prog="action_gate", description="Stage-only safety gate for agent actions.")
+    p = _Parser(prog="virgil_gate", description="Stage-only safety gate for agent actions.")
     sub = p.add_subparsers(dest="command", required=True, parser_class=_Parser)
     s = sub.add_parser("stage", help="check a contract + request and stage a plan (never executes)")
-    s.add_argument("--contract", required=True, help="path to signed nbg.handoff/1 contract JSON")
-    s.add_argument("--request", required=True, help="path to action_gate.request/1 JSON")
+    s.add_argument("--contract", required=True, help="path to signed source-check.handoff/1 contract JSON")
+    s.add_argument("--request", required=True, help="path to virgil_gate.request/1 JSON")
     s.add_argument("--as-of", default=None,
                    help="ISO-8601 time WITH timezone (e.g. 2026-11-29T03:00:00Z). Default: current UTC time.")
     s.add_argument("--key-env", default=DEFAULT_KEY_ENV,

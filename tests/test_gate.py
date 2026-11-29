@@ -5,8 +5,8 @@ from datetime import timedelta
 
 from tests.helpers import AS_OF, KEY, fx
 
-from action_gate.fixtures import sign
-from action_gate.gate import stage
+from virgil_gate.fixtures import sign
+from virgil_gate.gate import stage
 
 
 def run(contract="contract.valid.json", request="request.valid.json", **kw):
@@ -72,7 +72,7 @@ class ContractRefusals(unittest.TestCase, Invariants):
         self.refused("CONTRACT_EXPIRED", as_of=AS_OF + timedelta(days=7))
 
     def test_expires_exactly_at_as_of(self):
-        from action_gate.canonical import parse_aware_utc
+        from virgil_gate.canonical import parse_aware_utc
         exp = parse_aware_utc(fx("contract.valid.json")["expires_at"])
         self.refused("CONTRACT_EXPIRED", as_of=exp)
 
@@ -138,7 +138,7 @@ class ContractRefusals(unittest.TestCase, Invariants):
             "unknown capability": lambda c: c["permissions"].update(capabilities=["read", "execute"]),
             "must_revalidate false": lambda c: c["assumptions"]["unconfirmed"][0].update(must_revalidate=False),
             "bad tier": lambda c: c["assumptions"]["confirmed"][0].update(tier="T5-made-up"),
-            "wrong contract version": lambda c: c.update(contract="nbg.handoff/0"),
+            "wrong contract version": lambda c: c.update(contract="source-check.handoff/0"),
         }
         for name, edit in cases.items():
             with self.subTest(name):
@@ -283,7 +283,7 @@ class InvalidRequests(unittest.TestCase, Invariants):
 
 class FixturesAreReproducible(unittest.TestCase):
     def test_files_match_generator(self):
-        from action_gate.fixtures import all_fixtures
+        from virgil_gate.fixtures import all_fixtures
         for name, body in all_fixtures().items():
             with self.subTest(name):
                 self.assertEqual(fx(name), body)

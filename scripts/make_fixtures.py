@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from action_gate.fixtures import all_fixtures  # noqa: E402
+from virgil_gate.fixtures import all_fixtures  # noqa: E402
 
 out = ROOT / "fixtures" / "contractor-quote"
 out.mkdir(parents=True, exist_ok=True)

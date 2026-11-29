@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "nbg.handoff/1",
-  "title": "No Bullshit Goggles execution handoff contract v1 (signed) - action-gate vendored copy",
+  "$id": "source-check.handoff/1",
+  "title": "Source Check execution handoff contract v1 (signed) - virgil-gate vendored copy",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,7 +17,7 @@
   ],
   "properties": {
     "contract": {
-      "const": "nbg.handoff/1"
+      "const": "source-check.handoff/1"
     },
     "verification_id": {
       "type": "string",
@@ -205,5 +205,5 @@
       "description": "Human-readable context only. Downstream execution logic is forbidden from branching on this field."
     }
   },
-  "$comment": "Vendored by action-gate. Mirrors the hardened no-bullshit-goggles v1.1 schema: provenance.signature {alg,key_id,value} replaces bundle_sha256; source tiers S0/S1/S2; capabilities uniqueItems. Replace with the upstream file once it is final."
+  "$comment": "Vendored by virgil-gate. Mirrors the hardened source-check v1.1 schema: provenance.signature {alg,key_id,value} replaces bundle_sha256; source tiers S0/S1/S2; capabilities uniqueItems. Replace with the upstream file once it is final."
 }

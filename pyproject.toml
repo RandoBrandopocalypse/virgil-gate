@@ -1,5 +1,5 @@
 [project]
-name = "action-gate"
+name = "virgil-gate"
 version = "0.1.0"
 description = "Stage-only safety gate for agent actions: signed contract first, halt on gaps, enforce limits, never execute."
 readme = "README.md"
@@ -8,10 +8,10 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-action-gate = "action_gate.cli:main"
+virgil-gate = "virgil_gate.cli:main"
 
 [tool.setuptools]
-packages = ["action_gate"]
+packages = ["virgil_gate"]
 
 [tool.setuptools.package-data]
-action_gate = ["schemas/*.json"]
+virgil_gate = ["schemas/*.json"]

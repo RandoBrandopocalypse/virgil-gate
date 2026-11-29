@@ -4,7 +4,7 @@
   python3 scripts/make_sample_contract.py --ttl 7d --out /tmp/contract.json
   python3 scripts/make_sample_contract.py --ttl 7d --now 2026-11-28T18:00:00Z --out c.json
 
-Signing key: read from the env var named by --key-env (default ACTION_GATE_HMAC_KEY).
+Signing key: read from the env var named by --key-env (default VIRGIL_GATE_HMAC_KEY).
 --use-test-key signs with the published TEST-ONLY dummy key instead (demos only).
 """
 import argparse
@@ -17,8 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from action_gate.canonical import InputError, iso_z, parse_aware_utc  # noqa: E402
-from action_gate.fixtures import TEST_ONLY_DUMMY_HMAC_KEY, contract_body, sign  # noqa: E402
+from virgil_gate.canonical import InputError, iso_z, parse_aware_utc  # noqa: E402
+from virgil_gate.fixtures import TEST_ONLY_DUMMY_HMAC_KEY, contract_body, sign  # noqa: E402
 
 
 def parse_ttl(text: str) -> timedelta:
@@ -34,7 +34,7 @@ def main(argv=None) -> int:
     p.add_argument("--ttl", default="7d")
     p.add_argument("--now", default=None, help="ISO-8601 with timezone; default current UTC")
     p.add_argument("--out", required=True)
-    p.add_argument("--key-env", default="ACTION_GATE_HMAC_KEY")
+    p.add_argument("--key-env", default="VIRGIL_GATE_HMAC_KEY")
     p.add_argument("--use-test-key", action="store_true")
     a = p.parse_args(argv)
     try:

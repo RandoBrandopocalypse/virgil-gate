@@ -1,6 +1,6 @@
-"""Cross-check against the sibling no-bullshit-goggles checkout, if one is next to this repo.
+"""Cross-check against the sibling source-check checkout, if one is next to this repo.
 
-Skipped when ../no-bullshit-goggles/scripts/contract_validate.py is absent or not hardened,
+Skipped when ../source-check/scripts/contract_validate.py is absent or not hardened,
 so this repo's own CI stays green on its own. In the Option A staging folder it runs for real.
 """
 import importlib.util
@@ -13,10 +13,10 @@ from unittest import mock
 
 from tests.helpers import AS_OF, KEY, ROOT, fx
 
-from action_gate import contract_adapter
-from action_gate.gate import stage
+from virgil_gate import contract_adapter
+from virgil_gate.gate import stage
 
-SIBLING = Path(os.environ.get("ACTION_GATE_SIBLING_NBG", ROOT.parent / "no-bullshit-goggles")) / "scripts"
+SIBLING = Path(os.environ.get("VIRGIL_GATE_SIBLING_SOURCE_CHECK", ROOT.parent / "source-check")) / "scripts"
 
 
 def _sibling_is_hardened() -> bool:
@@ -36,7 +36,7 @@ def _sibling_is_hardened() -> bool:
     return callable(fn) and all(k in inspect.signature(fn).parameters for k in ("key", "now"))
 
 
-@unittest.skipUnless(_sibling_is_hardened(), "no hardened sibling no-bullshit-goggles checkout")
+@unittest.skipUnless(_sibling_is_hardened(), "no hardened sibling source-check checkout")
 class SiblingUpstream(unittest.TestCase):
     def run_with_sibling(self, contract, request="request.valid.json", **kw):
         with mock.patch.dict(os.environ, {contract_adapter.ENV_UPSTREAM: str(SIBLING)}):

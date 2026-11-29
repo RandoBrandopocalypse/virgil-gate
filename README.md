@@ -1,16 +1,21 @@
-# action-gate
+# virgil-gate
 
 ![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) ![Active development](https://img.shields.io/badge/development-active-blue) ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-green)
 
-**A small, stage-only safety gate for AI agents.** Before an agent is allowed to *propose* doing something that matters (paying a deposit, approving a quote, placing an order), action-gate checks three things and then stops:
+**A small, stage-only safety gate for AI agents.** Before an agent is allowed to *propose* doing something that matters (paying a deposit, approving a quote, placing an order), virgil-gate checks three things and then stops:
 
-1. **Is the permission slip real?** The agent must hold a signed `nbg.handoff/1` contract from `no-bullshit-goggles`. If the signature is wrong, the contract has expired, or it is malformed, the gate refuses.
+1. **Is the permission slip real?** The agent must hold a signed `source-check.handoff/1` contract from `source-check`. If the signature is wrong, the contract has expired, or it is malformed, the gate refuses.
 2. **Is anything missing or unchecked?** If any required value is blank (`null`) or any outside fact hasn't been verified, the gate stages **nothing** and returns `GAP_REQUIRED` with a list of what a person needs to fill in.
 3. **Is it within limits?** The total amount and the number of actions are checked in Python against the contract's `max_notional` and `max_actions`.
 
 If all three pass, it returns a **staged plan** with `requires_human_ack: true`. It never executes, pays, sends, or posts anything. A person reviews the plan and decides.
 
 > **Not financial, tax, legal, or investment advice.** This is experimental reference software. Every output carries this disclaimer.
+
+**Try it in 3 seconds:** `python3 demo.py` runs all 8 fixture cases offline and shows what is staged, held as a gap, or refused.
+
+Part of **keymaker**, a small portfolio of checkable agent-safety tools (see the RandoBrandopocalypse profile README).
+Formerly named `action-gate` (renamed before its first release; see [CHANGELOG.md](CHANGELOG.md)).
 
 It replaces the archived `brokerage-tax-desk` prototype. It does no tax math and knows nothing about any broker.
 
@@ -20,23 +25,23 @@ Needs Python 3.10+ and nothing else.
 
 ```bash
 # The fixtures are signed with a published TEST-ONLY dummy key. Never use it for real.
-export ACTION_GATE_HMAC_KEY='TEST-ONLY-DUMMY-KEY-not-a-secret-action-gate-fixtures'
+export VIRGIL_GATE_HMAC_KEY='TEST-ONLY-DUMMY-KEY-not-a-secret-virgil-gate-fixtures'
 
 # 1. A valid contractor quote: staged for a human, exit code 0
-python3 -m action_gate stage \
+python3 -m virgil_gate stage \
   --contract fixtures/contractor-quote/contract.valid.json \
   --request  fixtures/contractor-quote/request.valid.json \
   --as-of 2026-11-29T00:00:00Z
 
 # 2. Same request, but the quote amount is blank: GAP_REQUIRED, zero actions, exit code 2
-python3 -m action_gate stage \
+python3 -m virgil_gate stage \
   --contract fixtures/contractor-quote/contract.valid.json \
   --request  fixtures/contractor-quote/request.null-param.json \
   --as-of 2026-11-29T00:00:00Z
 
 # 3. Try it "today": make a fresh contract valid for 7 days, then leave --as-of off
 python3 scripts/make_sample_contract.py --ttl 7d --use-test-key --out /tmp/contract.json
-python3 -m action_gate stage --contract /tmp/contract.json \
+python3 -m virgil_gate stage --contract /tmp/contract.json \
   --request fixtures/contractor-quote/request.valid.json
 ```
 
@@ -71,11 +76,11 @@ Regenerate them with `python3 scripts/make_fixtures.py` (deterministic; CI check
 ## CLI
 
 ```
-python3 -m action_gate stage --contract C.json --request R.json [--as-of ISO] [--key-env NAME] [--compact]
+python3 -m virgil_gate stage --contract C.json --request R.json [--as-of ISO] [--key-env NAME] [--compact]
 ```
 
 - `--as-of` defaults to the **current UTC time**. If given, it must include a timezone (`Z` or `-06:00`); a naive time is rejected with one line of JSON.
-- The HMAC key is read from the env var named by `--key-env` (default `ACTION_GATE_HMAC_KEY`). No key → `REFUSED` / `KEY_MISSING`. Keys never go in files in this repo.
+- The HMAC key is read from the env var named by `--key-env` (default `VIRGIL_GATE_HMAC_KEY`). No key → `REFUSED` / `KEY_MISSING`. Keys never go in files in this repo.
 
 | Exit | Status | Meaning |
 |---|---|---|
@@ -84,15 +89,15 @@ python3 -m action_gate stage --contract C.json --request R.json [--as-of ISO] [-
 | 3 | `REFUSED` | Contract invalid/expired/unsigned, limits exceeded, or bad request. Zero actions staged. |
 | 4 | `INPUT_ERROR` | Bad arguments, unreadable file, invalid JSON (incl. duplicate keys or NaN), naive `--as-of`. One-line JSON. |
 
-## Using the real no-bullshit-goggles validator
+## Using the real source-check validator
 
-By default action-gate uses its bundled copy of the hardened `contract_validate` interface (`action_gate/reference_validator.py`). To use the upstream file instead:
+By default virgil-gate uses its bundled copy of the hardened `contract_validate` interface (`virgil_gate/reference_validator.py`). To use the upstream file instead:
 
 ```bash
-export ACTION_GATE_NBG_SCRIPTS=/path/to/no-bullshit-goggles/scripts
+export VIRGIL_GATE_SOURCE_CHECK_SCRIPTS=/path/to/source-check/scripts
 ```
 
-The adapter (`action_gate/contract_adapter.py`) only accepts an upstream `validate_contract(data, agent_tools, *, key, now)`. The old v1.0.0 validator (no signature, hidden clock) is refused with `VALIDATOR_NOT_HARDENED`. Upstream error codes are mapped to the gate's codes and the original is kept in `upstream_code`.
+The adapter (`virgil_gate/contract_adapter.py`) only accepts an upstream `validate_contract(data, agent_tools, *, key, now)`. The old v1.0.0 validator (no signature, hidden clock) is refused with `VALIDATOR_NOT_HARDENED`. Upstream error codes are mapped to the gate's codes and the original is kept in `upstream_code`.
 
 ## What this does NOT do
 
@@ -106,14 +111,14 @@ The adapter (`action_gate/contract_adapter.py`) only accepts an upstream `valida
 ## Layout
 
 ```text
-action_gate/
+virgil_gate/
   cli.py                 # argparse CLI, exit codes
   gate.py                # the decision order above
   contract_adapter.py    # the only place contract_validate is called
   reference_validator.py # bundled hardened contract_validate (stdlib only)
   canonical.py           # strict JSON loading, timestamps
   fixtures.py            # contractor-quote fixture builder + TEST-ONLY dummy key
-  schemas/nbg.handoff.v1.schema.json
+  schemas/source-check.handoff.v1.schema.json
 fixtures/contractor-quote/  # generated fixtures
 scripts/                    # make_fixtures.py, make_sample_contract.py
 tests/                      # unittest; no network

@@ -10,7 +10,7 @@ from . import DISCLAIMER, __version__
 from .canonical import InputError, canonical_bytes, iso_z, parse_aware_utc
 from .contract_adapter import ContractRefusal, check_contract
 
-REQUEST_VERSION = "action_gate.request/1"
+REQUEST_VERSION = "virgil_gate.request/1"
 ACTION_REQUIRED_FIELDS = ("type", "target", "amount", "currency")
 ACTION_ALLOWED_FIELDS = set(ACTION_REQUIRED_FIELDS) | {"note"}
 DEPENDENCY_ALLOWED_FIELDS = {"id", "claim", "verified", "source_id", "checked_at"}
@@ -26,7 +26,7 @@ class RequestInvalid(Exception):
 def _result(status, *, as_of, code=None, reason=None, gaps=None, report=None, actions=None, total=None):
     actions = actions or []
     out = {
-        "gate": f"action-gate/{__version__}",
+        "gate": f"virgil-gate/{__version__}",
         "status": status,
         "code": code,
         "reason": reason,

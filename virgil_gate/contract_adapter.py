@@ -1,7 +1,7 @@
-"""The one place action-gate talks to contract_validate.
+"""The one place virgil-gate talks to contract_validate.
 
-Default provider: action_gate.reference_validator (bundled copy of the hardened interface).
-Override: set ACTION_GATE_NBG_SCRIPTS to a no-bullshit-goggles scripts/ folder and its
+Default provider: virgil_gate.reference_validator (bundled copy of the hardened interface).
+Override: set VIRGIL_GATE_SOURCE_CHECK_SCRIPTS to a source-check scripts/ folder and its
 contract_validate.validate_contract is used instead, but ONLY if it accepts the hardened
 keyword arguments `key` and `now`. The old v1.0.0 validator (no signature, hidden clock)
 is refused, because it cannot detect the tampering described in Consultant Brief F03.
@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import reference_validator
 
-ENV_UPSTREAM = "ACTION_GATE_NBG_SCRIPTS"
+ENV_UPSTREAM = "VIRGIL_GATE_SOURCE_CHECK_SCRIPTS"
 REQUIRED_KWARGS = ("key", "now")
 AGENT_TOOLS = frozenset({"read", "compute", "stage"})
 CODE_MAP = {
@@ -45,7 +45,7 @@ def _load_upstream(scripts_dir: str):
     path = Path(scripts_dir) / "contract_validate.py"
     if not path.is_file():
         raise ContractRefusal("VALIDATOR_UNAVAILABLE", f"{ENV_UPSTREAM} is set but {path} was not found")
-    spec = importlib.util.spec_from_file_location("nbg_contract_validate", path)
+    spec = importlib.util.spec_from_file_location("source_check_contract_validate", path)
     module = importlib.util.module_from_spec(spec)
     old, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # don't litter the other repo
     try:
@@ -87,7 +87,7 @@ def _map(exc: Exception) -> ContractRefusal:
 def check_contract(contract, *, as_of: datetime, hmac_key: bytes | None, validator=None) -> dict:
     """Run contract_validate FIRST. Returns its report dict or raises ContractRefusal."""
     if not hmac_key:  # never let an upstream fall back to some key file on disk
-        raise ContractRefusal("KEY_MISSING", "no HMAC key provided (set ACTION_GATE_HMAC_KEY)")
+        raise ContractRefusal("KEY_MISSING", "no HMAC key provided (set VIRGIL_GATE_HMAC_KEY)")
     fn = validator or get_validator()
     try:
         report = fn(contract, set(AGENT_TOOLS), key=hmac_key, now=as_of)
