@@ -1,6 +1,6 @@
 [project]
 name = "virgil-gate"
-version = "0.1.0"
+version = "1.1.0"
 description = "Stage-only safety gate for agent actions: signed contract first, halt on gaps, enforce limits, never execute."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -4,7 +4,7 @@ It checks a signed source-check.handoff/1 contract first, then halts (GAP_REQUIR
 required is missing or unverified, enforces max_notional / max_actions in code, and
 returns a staged plan that a human must acknowledge. It never executes anything.
 """
-__version__ = "0.1.0"
+__version__ = "1.1.0"
 
 DISCLAIMER = (
     "Experimental reference software. Not financial, tax, legal, or investment advice. "
