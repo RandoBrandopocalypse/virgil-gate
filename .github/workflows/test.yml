@@ -28,3 +28,19 @@ jobs:
         run: |
           python scripts/make_fixtures.py
           git diff --exit-code fixtures/
+
+  live-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pull the pinned sample and sinkhole images
+        run: |
+          docker pull python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+          docker pull nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+      - name: Harmless sample passes and a network call is blocked
+        env:
+          VIRGIL_GATE_LIVE_DOCKER: "1"
+        run: python -m unittest tests.test_install_live -v

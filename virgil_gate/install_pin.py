@@ -8,6 +8,7 @@ a canonical manifest, because a folder is more than one file.
 """
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import os
@@ -35,6 +36,29 @@ _CONFIG_DIR_NAMES = {".claude", ".cursor", ".vscode", ".devcontainer"}
 _DETONATIONS = (
     "python", "multiple-python", "inert", "shell", "archive", "binary", "unsupported", "mixed", "unknown",
 )
+
+
+def _reparse_point(path: Path) -> bool:
+    """True for a Windows junction or other reparse point. False on other systems."""
+    if os.name != "nt":
+        return False
+    checker = getattr(path, "is_junction", None)
+    try:
+        if callable(checker) and checker():
+            return True
+    except OSError:
+        return True
+    try:
+        wintypes = ctypes.wintypes
+        get_attrs = ctypes.windll.kernel32.GetFileAttributesW
+        get_attrs.argtypes = [wintypes.LPCWSTR]
+        get_attrs.restype = wintypes.DWORD
+        attrs = get_attrs(os.fspath(path))
+    except (AttributeError, OSError, ValueError):
+        return False
+    if attrs == 0xFFFFFFFF:
+        return False
+    return bool(attrs & 0x400)
 
 
 class PinError(Exception):
@@ -114,7 +138,7 @@ def pin_path(path: str | Path, *, claimed_kind: str | None = None) -> PinnedArti
     src = Path(path)
     if not src.exists() and not src.is_symlink():
         raise PinError("FILE_UNREADABLE", f"cannot read {src.name}: no such file")
-    if src.is_symlink():
+    if src.is_symlink() or _reparse_point(src):
         raise PinError("SYMLINK_REFUSED", "refusing to pin a symlink; pass the real file or folder")
     tmp = tempfile.TemporaryDirectory(prefix="virgil-gate-")
     try:
@@ -300,7 +324,7 @@ def _walk_tree(src: Path):
         for dirname in dirnames:
             _reject_name(dirname)
             child = Path(dirpath) / dirname
-            if child.is_symlink():
+            if child.is_symlink() or _reparse_point(child):
                 raise PinError("SYMLINK_REFUSED", "refusing a symlink inside the folder")
             kept.append(dirname)
         dirnames[:] = kept
@@ -310,6 +334,8 @@ def _walk_tree(src: Path):
         for filename in filenames:
             _reject_name(filename)
             child = Path(dirpath) / filename
+            if _reparse_point(child):
+                raise PinError("SYMLINK_REFUSED", "refusing a reparse point inside the folder")
             rel = child.relative_to(src).as_posix()
             if ".." in rel.split("/") or rel.startswith("/"):
                 raise PinError("PATH_TRAVERSAL", "folder member escapes the folder")
@@ -323,8 +349,9 @@ def _walk_tree(src: Path):
 
 
 def _read_regular(path: Path) -> bytes:
-    if path.is_symlink():
+    if path.is_symlink() or _reparse_point(path):
         raise PinError("SYMLINK_REFUSED", "refusing to read a symlink")
+    before = path.lstat()
     flags = _open_flags(os.O_RDONLY)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -337,6 +364,10 @@ def _read_regular(path: Path) -> bytes:
         raise PinError("FILE_UNREADABLE", f"cannot read {path.name}: {exc.strerror}") from None
     try:
         st = os.fstat(fd)
+        if not hasattr(os, "O_NOFOLLOW") and (before.st_dev, before.st_ino) != (st.st_dev, st.st_ino):
+            raise PinError("SYMLINK_REFUSED", "the file changed between the name check and the read")
+        if _reparse_point(path):
+            raise PinError("SYMLINK_REFUSED", "refusing a reparse point")
         if not stat.S_ISREG(st.st_mode):
             raise PinError("UNSAFE_FILE_TYPE", "only regular files can be pinned")
         if st.st_nlink > 1:
@@ -447,11 +478,24 @@ def _detonation_for(records: list[tuple[str, bytes, str]]) -> tuple[str, str | N
     return "unknown", None
 
 
+def _package_text_name(base: str) -> bool:
+    lower = base.lower()
+    if lower in {"requirements.txt", "constraints.txt"}:
+        return True
+    if lower.startswith("requirements-") and lower.endswith(".txt"):
+        return True
+    if lower.startswith("constraints-") and lower.endswith(".txt"):
+        return True
+    return False
+
+
 def _label_text(rel: str, sniff: str) -> str:
     if sniff in {"python", "shell", "archive", "binary", "unsupported-archive"}:
         return "python" if sniff == "python" else "shell" if sniff == "shell" else sniff
     base = rel.split("/")[-1]
     ext = Path(base).suffix.lower()
+    if _package_text_name(base):
+        return "unknown"
     if base in _INERT_NAMES or ext in _INERT_EXTENSIONS:
         return "inert"
     return "unknown"
@@ -472,7 +516,7 @@ def config_blocks(paths: list[str]) -> list[tuple[str, str]]:
             code = "AGENT_CONFIG"
         elif norm.startswith(".github/workflows/") or "/.github/workflows/" in f"/{norm}":
             code = "AGENT_CONFIG"
-        elif base in {"package.json", "pyproject.toml"}:
+        elif base in {"package.json", "pyproject.toml"} or _package_text_name(base):
             code = "PACKAGE_CONFIG"
         if code and code not in seen:
             seen.add(code)

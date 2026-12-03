@@ -7,19 +7,22 @@ Order, and the first failure wins the status (every reason is still listed):
 2. Static scan of those exact bytes (and of an optional install command). Obvious
    traps such as ``curl | sh`` are blocked here, and the command is never run.
 3. Refuse to detonate when there is no HMAC key. A pass has to be signed.
-4. Detonate only inside the selected runner. The default runner is Docker with no
-   network. The Python audit runner and an external plugin run only after an
-   explicit opt-in. Archives are scanned but not executed by the built-in runners.
+4. Detonate only inside Docker or an opted-in plugin. Docker shares a network
+   namespace with a sinkhole container. A pass requires the host's own reading of
+   that log: no attempts, a clean exit, and a clean scan of the work directory.
+   There is no host audit runner. Archives are scanned but not executed.
 5. Judge the runner's report. The runner does not get to declare a pass. No report,
    a bad report, a hash mismatch, a timeout, or a bad behavior is a block.
 6. A pass only stages a signed receipt for a person. This module never installs.
+   The HMAC key is read only after every sandbox child has exited.
 
-A folder with no executable file is inspected in place (nothing is run) and can be
-staged only when the text scan is clean. ``--require-container`` on verify rejects
-that weaker receipt.
+A folder of notes is not an approval. Nothing ran, so the result is ``INERT_REVIEW``
+and the process does not exit 0. ``verify`` accepts a receipt only when it is signed
+with ``sandbox.host_attested`` true.
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -50,7 +53,7 @@ from .install_receipt import (
     verify_receipt_signature,
 )
 from .install_sandbox import (
-    AuditRunner,
+    DEFAULT_SINKHOLE_IMAGE,
     DockerRunner,
     PluginRunner,
     SandboxError,
@@ -83,6 +86,10 @@ _STRUCTURAL = {
 _PLAIN = {
     "PASS": "The checks finished without a blocked behavior. Nothing was installed. A person still has to agree.",
     "INERT_OK": "No executable file was found, and the text scan was clean. Nothing was run and nothing was installed.",
+    "INERT_REVIEW": "Nothing was executed. Notes are not an approval. A person has to read them. Nothing was installed.",
+    "NOT_ATTESTED": "This approval was not backed by the host's own network log. Nothing was installed.",
+    "SINKHOLE_FAILED": "The network log did not start or could not be read. Nothing was approved.",
+    "STARTUP_FILE": "A startup file such as .bashrc or .profile was created in the work directory.",
     "PIPE_TO_SHELL": "This looks like a pipe-to-shell install. It was not downloaded and not run.",
     "BASE64_PIPE": "This looks like a decoded payload piped into a shell. It was not run.",
     "EXEC_DECODE": "This looks like an encoded command passed to exec or eval. It was not run.",
@@ -111,8 +118,8 @@ _PLAIN = {
     "NEEDS_CONTAINER": "This file needs the container runner. The Python checker will not run shell scripts.",
     "WEAK_SANDBOX": "This approval did not come from a container the checker controlled. Nothing was installed.",
     "MONITOR_UNTRUSTED": (
-        "The program under test can rewrite the sandbox's own report, and there is no separate network log. "
-        "That cannot be an approval. Nothing was installed."
+        "The host did not attest this run from its own network log and work-directory scan. "
+        "A container report on its own is not an approval. Nothing was installed."
     ),
     "IMAGE_NOT_PINNED": "The container image is not pinned by sha256 digest, so it was not run.",
     "EXEC_NETWORK": "This file uses exec or eval next to a network import. It was not run.",
@@ -317,16 +324,19 @@ class _Built(tuple):
     pass
 
 
-def build_runner(name: str, *, plugin_argv: list[str] | None, docker_image: str):
+def build_runner(name: str, *, plugin_argv: list[str] | None, docker_image: str, sinkhole_image: str = DEFAULT_SINKHOLE_IMAGE):
     if name == "docker":
-        return DockerRunner(image=docker_image)
+        return DockerRunner(image=docker_image, sinkhole_image=sinkhole_image)
     if name == "audit":
-        return AuditRunner()
+        raise InputError(
+            "BAD_ARGUMENTS",
+            "the host audit runner has been removed because it ran untrusted code on this machine",
+        )
     if name == "plugin":
         if not plugin_argv:
             raise InputError("BAD_ARGUMENTS", "--runner plugin needs --plugin-cmd")
         return PluginRunner(plugin_argv)
-    raise InputError("BAD_ARGUMENTS", "runner must be docker, audit, or plugin")
+    raise InputError("BAD_ARGUMENTS", "runner must be docker or plugin")
 
 
 def check_install(
@@ -339,6 +349,7 @@ def check_install(
     runner_name: str = "docker",
     plugin_argv: list[str] | None = None,
     docker_image: str = "python:3.12-alpine",
+    sinkhole_image: str = DEFAULT_SINKHOLE_IMAGE,
     timeout_s: int = DEFAULT_TIMEOUT_S,
     ttl_s: int = DEFAULT_TTL_S,
     as_of: datetime,
@@ -346,6 +357,8 @@ def check_install(
     allow_weak: bool = False,
     trust_external: bool = False,
     allow_clock_override: bool = False,
+    key_pending: bool = False,
+    read_key=None,
 ) -> dict:
     as_of = _aware(as_of)
     if not allow_clock_override:
@@ -357,6 +370,14 @@ def check_install(
     if command is not None and (not isinstance(command, str) or len(command) > MAX_COMMAND_CHARS):
         raise InputError("BAD_ARGUMENTS", "command is missing or too long")
     claimed = normalize_sha256(claimed_sha256)
+    held = {"key": hmac_key, "read": read_key}
+
+    def materialize() -> bytes | None:
+        """Read the HMAC key. Call this only after every sandbox child has exited."""
+        if held["read"] is not None:
+            held["key"] = held["read"]()
+            held["read"] = None
+        return held["key"]
     claimed_kind = normalize_kind(kind)
     command_text = command.strip() if isinstance(command, str) else ""
     if not artifact and not command_text:
@@ -379,7 +400,7 @@ def check_install(
                     reasons=[exc.code],
                     as_of=as_of,
                     ttl_s=ttl_s,
-                    hmac_key=hmac_key,
+                    hmac_key=materialize(),
                     pinned=None,
                     command_text=command_text,
                     static=[{"source": "static", "severity": "block", "code": exc.code, "detail": str(exc)}],
@@ -400,14 +421,18 @@ def check_install(
                 )
         block = primary_block(static)
         if block is not None or pinned is None:
-            reasons = [str(item["code"]) for item in static if item.get("severity") == "block"] or ["ARTIFACT_REQUIRED"]
+            codes = [str(item["code"]) for item in static if item.get("severity") == "block"]
+            if block is not None:
+                lead = str(block["code"])
+                codes = [lead] + [code for code in codes if code != lead]
+            reasons = codes or ["ARTIFACT_REQUIRED"]
             return _finish(
                 status="BLOCKED",
                 verdict="FAIL",
                 reasons=reasons,
                 as_of=as_of,
                 ttl_s=ttl_s,
-                hmac_key=hmac_key,
+                hmac_key=materialize(),
                 pinned=pinned,
                 command_text=command_text,
                 static=static,
@@ -415,7 +440,23 @@ def check_install(
                 sandbox_meta={"runner": runner_name, "isolation": "none", "ran": False, "monitor": ""},
                 timeout_s=timeout_s,
             )
-        if not hmac_key:
+        if pinned.detonation == "inert":
+            # Nothing ran. Exit is not 0, and this is not an approval.
+            return _finish(
+                status="BLOCKED",
+                verdict="FAIL",
+                reasons=["INERT_REVIEW"],
+                as_of=as_of,
+                ttl_s=ttl_s,
+                hmac_key=materialize() if (hmac_key or key_pending) else None,
+                pinned=pinned,
+                command_text=command_text,
+                static=static,
+                obs=blank_observation(pinned.sha256, monitor="virgil-gate-inspect", detonated=False),
+                sandbox_meta={"runner": "inspect", "isolation": "inert-inspect", "ran": False, "monitor": "virgil-gate-inspect", "host_attested": False},
+                timeout_s=timeout_s,
+            )
+        if not hmac_key and not key_pending:
             return _finish(
                 status="BLOCKED",
                 verdict="FAIL",
@@ -430,39 +471,11 @@ def check_install(
                 sandbox_meta={"runner": runner_name, "isolation": "none", "ran": False, "monitor": ""},
                 timeout_s=timeout_s,
             )
-        if pinned.detonation == "inert":
-            obs = blank_observation(pinned.sha256, monitor="virgil-gate-inspect", detonated=True)
-            return _decide(
-                pinned=pinned,
-                command_text=command_text,
-                static=static,
-                obs=obs,
-                problems=[],
-                sandbox_meta={"runner": "inspect", "isolation": "inert-inspect", "ran": False, "monitor": "virgil-gate-inspect"},
-                as_of=as_of,
-                ttl_s=ttl_s,
-                hmac_key=hmac_key,
-                timeout_s=timeout_s,
-                inert=True,
-            )
-        active = runner if runner is not None else build_runner(runner_name, plugin_argv=plugin_argv, docker_image=docker_image)
+        active = runner if runner is not None else build_runner(
+            runner_name, plugin_argv=plugin_argv, docker_image=docker_image, sinkhole_image=sinkhole_image
+        )
         isolation = getattr(active, "isolation", "none")
         active_name = getattr(active, "name", runner_name)
-        if isolation == "subprocess-audit" and not allow_weak:
-            return _finish(
-                status="BLOCKED",
-                verdict="FAIL",
-                reasons=["WEAK_SANDBOX"],
-                as_of=as_of,
-                ttl_s=ttl_s,
-                hmac_key=hmac_key,
-                pinned=pinned,
-                command_text=command_text,
-                static=static,
-                obs=None,
-                sandbox_meta={"runner": active_name, "isolation": isolation, "ran": False, "monitor": ""},
-                timeout_s=timeout_s,
-            )
         if isolation == "external" and not trust_external:
             return _finish(
                 status="BLOCKED",
@@ -470,7 +483,7 @@ def check_install(
                 reasons=["EXTERNAL_UNTRUSTED"],
                 as_of=as_of,
                 ttl_s=ttl_s,
-                hmac_key=hmac_key,
+                hmac_key=materialize(),
                 pinned=pinned,
                 command_text=command_text,
                 static=static,
@@ -478,14 +491,14 @@ def check_install(
                 sandbox_meta={"runner": active_name, "isolation": isolation, "ran": False, "monitor": ""},
                 timeout_s=timeout_s,
             )
-        if isolation not in {"container", "subprocess-audit", "external"}:
+        if isolation not in {"container", "external"}:
             return _finish(
                 status="BLOCKED",
                 verdict="FAIL",
                 reasons=["ISOLATION_UNKNOWN"],
                 as_of=as_of,
                 ttl_s=ttl_s,
-                hmac_key=hmac_key,
+                hmac_key=materialize(),
                 pinned=pinned,
                 command_text=command_text,
                 static=static,
@@ -506,7 +519,7 @@ def check_install(
                     reasons=[exc.code],
                     as_of=as_of,
                     ttl_s=ttl_s,
-                    hmac_key=hmac_key,
+                    hmac_key=materialize(),
                     pinned=pinned,
                     command_text=command_text,
                     static=static,
@@ -527,7 +540,7 @@ def check_install(
                     reasons=[exc.code],
                     as_of=as_of,
                     ttl_s=ttl_s,
-                    hmac_key=hmac_key,
+                    hmac_key=materialize(),
                     pinned=pinned,
                     command_text=command_text,
                     static=static,
@@ -547,11 +560,11 @@ def check_install(
                     "isolation": isolation,
                     "ran": True,
                     "monitor": obs.get("monitor", ""),
-                    "host_attested": False,
+                    "host_attested": bool(getattr(active, "host_attested", False)),
                 },
                 as_of=as_of,
                 ttl_s=ttl_s,
-                hmac_key=hmac_key,
+                hmac_key=materialize(),
                 timeout_s=timeout_s,
                 inert=False,
             )
@@ -607,15 +620,15 @@ def _decide(
     if (
         not reasons
         and not inert
-        and sandbox_meta.get("isolation") in {"subprocess-audit", "container"}
+        and sandbox_meta.get("isolation") == "container"
         and not sandbox_meta.get("host_attested")
     ):
         reasons = ["MONITOR_UNTRUSTED"]
     if not reasons and inert:
-        reasons = ["INERT_OK"]
+        reasons = ["INERT_REVIEW"]
     if not reasons:
         reasons = ["PASS"]
-    blocked = reasons[0] not in {"PASS", "INERT_OK"}
+    blocked = reasons[0] != "PASS"
     if blocked:
         return _finish(
             status="BLOCKED",
@@ -631,7 +644,7 @@ def _decide(
             sandbox_meta=sandbox_meta,
             timeout_s=timeout_s,
         )
-    code = "INERT_OK" if inert else "PASS"
+    code = "PASS"
     reason = _external_pass_reason() if sandbox_meta.get("isolation") == "external" and code == "PASS" else None
     return _finish(
         status="STAGED",
@@ -700,7 +713,9 @@ def verify_install(
     isolation = sandbox.get("isolation")
     if require_container and isolation != "container":
         return _verify_result("BLOCKED", ["WEAK_SANDBOX"], as_of, artifact_sha=None)
-    if isolation not in {"container", "subprocess-audit", "external", "inert-inspect"}:
+    if sandbox.get("host_attested") is not True:
+        return _verify_result("BLOCKED", ["NOT_ATTESTED"], as_of, artifact_sha=None)
+    if isolation not in {"container", "external", "inert-inspect"}:
         return _verify_result("BLOCKED", ["ISOLATION_UNKNOWN"], as_of, artifact_sha=None)
     artifact_info = body.get("artifact") if isinstance(body.get("artifact"), dict) else {}
     try:
@@ -742,6 +757,31 @@ def verify_install(
         pinned.cleanup()
 
 
+def _emit_dir_flags() -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _emit_subdir(parent_fd: int, name: str) -> int:
+    """Open or create a directory without following a symlink."""
+    flags = _emit_dir_flags()
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise InputError("SYMLINK_REFUSED", "refusing to emit through a symlink") from None
+        raise InputError("FILE_UNREADABLE", f"cannot create {name}: {exc.strerror}") from None
+
+
 def _emit_pinned(pinned: PinnedArtifact, emit_dir: str) -> None:
     """Copy the exact pinned bytes into a new folder. This still does not install them."""
     dest = Path(emit_dir)
@@ -750,22 +790,47 @@ def _emit_pinned(pinned: PinnedArtifact, emit_dir: str) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     if any(dest.iterdir()):
         raise InputError("BAD_ARGUMENTS", "emit directory must be empty")
-    for rel in sorted(pinned.file_hashes):
-        target = dest / rel
-        if os.path.islink(target) or ".." in rel.split("/"):
-            raise InputError("SYMLINK_REFUSED", "refusing an unsafe emit path")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        data = staged_bytes(pinned, rel)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        fd = os.open(target, flags, 0o600)
-        try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+    modes = {
+        str(item.get("path")): int(item.get("mode") or 0o644) & 0o777
+        for item in pinned.manifest
+        if item.get("kind") == "file"
+    }
+    root_fd = os.open(dest, _emit_dir_flags())
+    try:
+        for rel in sorted(pinned.file_hashes):
+            parts = rel.split("/")
+            if not parts or any(part in {"", ".", ".."} for part in parts):
+                raise InputError("SYMLINK_REFUSED", "refusing an unsafe emit path")
+            parent = root_fd
+            opened: list[int] = []
+            try:
+                for part in parts[:-1]:
+                    parent = _emit_subdir(parent, part)
+                    opened.append(parent)
+                data = staged_bytes(pinned, rel)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                if hasattr(os, "O_CLOEXEC"):
+                    flags |= os.O_CLOEXEC
+                if hasattr(os, "O_BINARY"):
+                    flags |= os.O_BINARY
+                mode = modes.get(rel, 0o644) or 0o644
+                fd = os.open(parts[-1], flags, mode, dir_fd=parent)
+                try:
+                    view = memoryview(data)
+                    while view:
+                        written = os.write(fd, view)
+                        if written <= 0:
+                            raise InputError("FILE_UNREADABLE", "could not finish writing the approved bytes")
+                        view = view[written:]
+                finally:
+                    os.close(fd)
+            finally:
+                for fd in reversed(opened):
+                    os.close(fd)
+    finally:
+        os.close(root_fd)
 
 
 def _merge_static_reasons(reasons: list[str]) -> list[str]:
@@ -796,7 +861,7 @@ def _finish(
     if verdict == "PASS" and not hmac_key:
         status, verdict, reasons = "BLOCKED", "FAIL", ["KEY_MISSING"]
     code = reasons[0]
-    if status == "STAGED" and code not in {"PASS", "INERT_OK", "RECEIPT_OK"}:
+    if status == "STAGED" and code not in {"PASS", "RECEIPT_OK"}:
         status, verdict = "BLOCKED", "FAIL"
     static_out = [_public_finding(item) for item in static][:40]
     dynamic_out = _dynamic_findings(obs) if obs else []
@@ -823,7 +888,8 @@ def _finish(
             "monitor": sandbox_meta.get("monitor") or "",
             "ran": bool(sandbox_meta.get("ran")),
             "detonated": bool(obs.get("detonated")) if obs else False,
-            "weak": sandbox_meta.get("isolation") == "subprocess-audit",
+            "weak": False,
+            "host_attested": bool(sandbox_meta.get("host_attested")) and status == "STAGED",
             "created_files": [_redact(item) for item in created[:30]],
             "stdout_excerpt": _excerpt(obs, hmac_key),
         },
@@ -836,7 +902,7 @@ def _finish(
     digest = None
     # The audit runner shares a machine with the payload. Do not sign its receipts:
     # a forged PASS must not become a verifiable approval.
-    sign_this = hmac_key if sandbox_meta.get("isolation") != "subprocess-audit" else None
+    sign_this = hmac_key
     if sign_this and status in {"STAGED", "BLOCKED"}:
         try:
             signed = sign_receipt(body, sign_this)
@@ -851,6 +917,8 @@ def _finish(
         body["code"] = code
         body["reason"] = _plain(code)
         body["requires_human_ack"] = False
+        if isinstance(body.get("sandbox"), dict):
+            body["sandbox"]["host_attested"] = False
     result = {
         "gate": f"virgil-gate/{__version__}",
         "command": "install",

@@ -3,13 +3,17 @@
 The gate decides the verdict. A runner only reports what it saw. It cannot set a
 pass bit that the gate will trust.
 
-* ``docker`` runs the artifact in a throwaway container with no network. This is
-  the default. If Docker is missing, the install is blocked.
-* ``audit`` runs a Python file in a child process with an audit hook. It is weaker
-  than a container. A clean audit report is not an approval.
+* ``docker`` runs the artifact in a throwaway container whose packets are forced
+  through a sinkhole container. A pass is possible only when the host's own log
+  of that sinkhole shows no network attempt. If Docker is missing, the install
+  is blocked.
 * ``plugin`` runs a program you supply (a cloud VM, a remote sandbox). It is not
-  started unless you opt in, and its report is still judged by the gate.
+  started unless you opt in. A local plugin is a process on this machine. The
+  install command does not put the HMAC key in that process's environment, and
+  it does not read the key until the plugin has exited. You are still trusting
+  the program you named.
 
+There is no host audit runner. Untrusted code is not executed on the host.
 Runners never receive the HMAC key and never use a shell.
 """
 from __future__ import annotations
@@ -22,15 +26,28 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .canonical import InputError, loads_strict
-from .install_limits import MAX_FILE_BYTES, OBS_VERSION, OUTPUT_CAP
+from .install_limits import MAX_FILE_BYTES, MAX_TREE_BYTES, OBS_VERSION, OUTPUT_CAP
 from .install_pin import PinnedArtifact, originals_problem, staged_bytes
 from .install_static import scan_bytes
 
 WORKER_PATH = Path(__file__).with_name("audit_worker.py")
-DEFAULT_DOCKER_IMAGE = "python:3.12-alpine"
+SINKHOLE_PATH = Path(__file__).with_name("sinkhole.py")
+# Manifest-list digests. ``docker pull`` of either ref selects the host architecture.
+DEFAULT_DOCKER_IMAGE = (
+    "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"
+)
+DEFAULT_SINKHOLE_IMAGE = (
+    "nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a"
+)
+_STARTUP_NAMES = {
+    ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile",
+    ".zshenv", ".zlogin", ".kshrc", ".wgetrc", ".curlrc", ".netrc", ".gitconfig",
+    ".pgpass", ".pythonrc", ".pydistutils.cfg", "crontab", "authorized_keys",
+}
 _REFUSE_CODES = {
     "NEEDS_CONTAINER", "NOT_DETONATED", "UNSUPPORTED_BINARY", "PATH_TRAVERSAL", "IMAGE_NOT_PINNED",
 }
@@ -241,8 +258,10 @@ def _kill(proc: subprocess.Popen) -> None:
     else:
         # Kill the checker and the sample it spawned. proc.kill() leaves the child
         # running on Windows, and that child keeps the staged folder locked.
+        root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        taskkill = os.path.join(root, "System32", "taskkill.exe")
         subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            [taskkill, "/F", "/T", "/PID", str(proc.pid)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -341,6 +360,15 @@ def host_post_scan(pinned: PinnedArtifact) -> tuple[str | None, list[dict], list
             if path.is_symlink() or not path.is_file():
                 continue
             rel = path.relative_to(root).as_posix()
+            if Path(rel).name.lower() in _STARTUP_NAMES:
+                dropped.append(
+                    {
+                        "source": "sandbox",
+                        "severity": "block",
+                        "code": "STARTUP_FILE",
+                        "detail": "a startup file was created in the work directory",
+                    }
+                )
             if rel in pinned.file_hashes:
                 continue
             created.append(rel)
@@ -394,106 +422,6 @@ def _apply_host(obs: dict, pinned: PinnedArtifact) -> None:
         obs["dropped_findings"].append(
             {"source": "sandbox", "severity": "block", "code": problem, "detail": problem}
         )
-
-
-class AuditRunner:
-    """Detonate a Python file in a child process. Shell and archives are refused here."""
-
-    name = "audit"
-    isolation = "subprocess-audit"
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def detonate(self, pinned: PinnedArtifact, *, timeout_s: float) -> dict:
-        self.calls += 1
-        if pinned.detonation == "shell":
-            return blank_observation(
-                pinned.sha256, monitor="virgil-gate-audit/refuse", detonated=False, refuse="NEEDS_CONTAINER"
-            )
-        if pinned.detonation != "python" or not pinned.entry_rel:
-            return blank_observation(
-                pinned.sha256, monitor="virgil-gate-audit/refuse", detonated=False, refuse="NOT_DETONATED"
-            )
-        base = Path(pinned.staged_dir).parent
-        canary = base / "canary"
-        result = base / "result.json"
-        nonce = secrets.token_hex(16)
-        token = secrets.token_bytes(16)
-        canary.write_bytes(token)
-        canary_inode = canary.stat().st_ino
-        result.write_bytes(b"")
-        result_inode = result.stat().st_ino
-        argv = [
-            sys.executable,
-            "-I",
-            str(WORKER_PATH),
-            "--work",
-            pinned.staged_dir,
-            "--result",
-            str(result),
-            "--canary",
-            str(canary),
-            "--nonce",
-            nonce,
-            "--sha256",
-            pinned.sha256,
-            "--timeout",
-            str(int(timeout_s)),
-            "--exec",
-            "python",
-            "--entry",
-            pinned.entry_rel,
-            "--stdout-result",
-            "0",
-            "--inside-container",
-            "0",
-        ]
-        try:
-            _code, _out, err, timed_out, overflow = run_capped(
-                argv, timeout=float(timeout_s) + 2.0, env=child_env(), cwd=pinned.staged_dir
-            )
-        except FileNotFoundError as exc:
-            raise SandboxError("SANDBOX_UNAVAILABLE", f"could not start the Python checker: {exc.strerror}") from None
-        obs = self._read_result(result, result_inode, nonce, pinned.sha256, timed_out, err)
-        try:
-            if canary.stat().st_ino != canary_inode or canary.read_bytes() != token:
-                obs["canary_ok"] = False
-        except OSError:
-            obs["canary_ok"] = False
-        _note_overflow(obs, overflow)
-        _apply_host(obs, pinned)
-        return obs
-
-    def _read_result(self, result: Path, inode: int, nonce: str, sha: str, timed_out: bool, err: bytes) -> dict:
-        try:
-            if result.stat().st_ino != inode:
-                raise SandboxError("SANDBOX_ESCAPE", "the sandbox result file was replaced")
-            text = result.read_text(encoding="utf-8")
-        except SandboxError:
-            raise
-        except OSError as exc:
-            raise SandboxError("SANDBOX_PROTOCOL", "the sandbox result could not be read") from exc
-        if not text.strip():
-            if timed_out:
-                obs = blank_observation(sha, monitor="virgil-gate-audit-worker/1", detonated=False, timed_out=True, exit_code=124)
-                obs["stderr_excerpt"] = _short(err.decode("utf-8", "replace"), 200)
-                return obs
-            raise SandboxError("SANDBOX_PROTOCOL", "the sandbox exited without a result")
-        try:
-            raw = loads_strict(text)
-        except InputError as exc:
-            raise SandboxError("SANDBOX_PROTOCOL", "the sandbox result was not valid JSON") from exc
-        if not isinstance(raw, dict):
-            raise SandboxError("SANDBOX_PROTOCOL", "the sandbox result was not an object")
-        reported = raw.get("nonce")
-        if not isinstance(reported, str) or not hmac.compare_digest(reported, nonce):
-            raise SandboxError("SANDBOX_PROTOCOL", "the sandbox result did not match this run")
-        raw.pop("nonce", None)
-        if timed_out:
-            raw["timed_out"] = True
-            raw["complete"] = False
-        return raw
 
 
 def _which_docker() -> str | None:
@@ -564,6 +492,7 @@ def build_docker_argv(
     gid: int,
     container_name: str,
     nonce: str,
+    network: str = "none",
 ) -> list[str]:
     """Argv for ``docker run``. Pure: it does not start Docker. No shell string is built."""
     image = validate_docker_image(image)
@@ -577,13 +506,21 @@ def build_docker_argv(
     worker = _docker_host_path(worker_path)
     if any(token.startswith("-") for token in (entry, sha256, nonce)):
         raise SandboxError("UNSAFE_PATH", "refusing an argument that starts with -")
+    if network == "none":
+        network_arg = "--network=none"
+    elif network.startswith("virgil-gate-") and all(ch in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in network):
+        # Docker rejects --dns together with --network=container. The sinkhole writes
+        # resolv.conf as 127.0.0.1 and redirects every other destination.
+        network_arg = f"--network=container:{network}"
+    else:
+        raise SandboxError("UNSAFE_PATH", "refusing a container network name")
     return [
         "docker",
         "run",
         "--rm",
         "--name",
         container_name,
-        "--network=none",
+        network_arg,
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
@@ -641,19 +578,136 @@ def build_docker_argv(
     ]
 
 
+def build_sinkhole_argv(*, image: str, script_path: str, container_name: str, nonce: str) -> list[str]:
+    image = validate_docker_image(image)
+    script = _docker_host_path(script_path)
+    if not container_name.startswith("virgil-gate-sink-") or any(
+        ch not in "abcdefghijklmnopqrstuvwxyz0123456789-" for ch in container_name
+    ):
+        raise SandboxError("UNSAFE_PATH", "refusing a sinkhole container name")
+    if nonce.startswith("-") or any(ch not in "0123456789abcdef" for ch in nonce):
+        raise SandboxError("UNSAFE_PATH", "refusing a sinkhole nonce")
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        container_name,
+        "--network=none",
+        "--cap-drop=ALL",
+        "--cap-add=NET_ADMIN",
+        "--security-opt=no-new-privileges:true",
+        "--pull=never",
+        "--pids-limit=32",
+        "--memory=128m",
+        "--memory-swap=128m",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,nodev,size=1m",
+        "--tmpfs",
+        "/run:rw,noexec,nosuid,nodev,size=1m",
+        "-v",
+        f"{script}:/monitor/sinkhole.py:ro",
+        image,
+        "python3",
+        "/monitor/sinkhole.py",
+        nonce,
+    ]
+
+
+def _read_sinkhole(name: str, nonce: str) -> tuple[bool, list[str], bool]:
+    """Return (ready, attempts, error) from the sinkhole container's own logs."""
+    try:
+        code, out, err, timed_out, _overflow = run_capped(
+            ["docker", "logs", name], timeout=10.0, env=_docker_env(), cwd=None
+        )
+    except (OSError, SandboxError):
+        return False, [], True
+    if timed_out or code not in (0, None):
+        return False, [], True
+    ready = False
+    error = False
+    attempts: list[str] = []
+    text = out.decode("utf-8", "replace") + "\n" + err.decode("utf-8", "replace")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            item = loads_strict(stripped)
+        except InputError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        event = item.get("event")
+        if event == "ready" and isinstance(item.get("nonce"), str) and hmac.compare_digest(item["nonce"], nonce):
+            ready = True
+        elif event == "attempt":
+            proto = str(item.get("proto") or "")
+            dst = str(item.get("dst") or "")
+            dport = item.get("dport")
+            attempts.append(f"{proto} {dst}:{dport}"[:120])
+        elif event == "error":
+            error = True
+    return ready, attempts[:30], error
+
+
+def _docker_rm(name: str) -> None:
+    subprocess.run(
+        ["docker", "rm", "-f", name],
+        timeout=15,
+        shell=False,
+        capture_output=True,
+        env=_docker_env(),
+        check=False,
+    )
+
+
+def _tree_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _hand_to_user(root: Path, uid: int, gid: int) -> None:
+    if not hasattr(os, "chown"):
+        return
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        os.chown(dirpath, uid, gid)
+        os.chmod(dirpath, 0o700)
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            try:
+                os.chown(path, uid, gid)
+                os.chmod(path, 0o600)
+            except OSError:
+                continue
+
+
 class DockerRunner:
-    """Throwaway container, no network, capabilities dropped, not root inside."""
+    """Throwaway container. Packets go to a sinkhole. The host reads that log."""
 
     name = "docker"
     isolation = "container"
 
-    def __init__(self, image: str = DEFAULT_DOCKER_IMAGE) -> None:
+    def __init__(self, image: str = DEFAULT_DOCKER_IMAGE, sinkhole_image: str = DEFAULT_SINKHOLE_IMAGE) -> None:
         self.image = image
+        self.sinkhole_image = sinkhole_image
         self.calls = 0
+        self.host_attested = False
 
     def detonate(self, pinned: PinnedArtifact, *, timeout_s: float) -> dict:
         self.calls += 1
-        # Shell is not traced. Exit code alone cannot prove it stayed off the network.
+        self.host_attested = False
         if pinned.detonation == "shell":
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
@@ -664,42 +718,121 @@ class DockerRunner:
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
             )
-        if image_digest(self.image) is None:
+        if image_digest(self.image) is None or image_digest(self.sinkhole_image) is None:
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="IMAGE_NOT_PINNED"
             )
         uid, gid = _uid_gid()
         if uid == 0:
-            raise SandboxError("REFUSING_ROOT", "refusing to start a container while this program is running as root")
+            uid, gid = 65534, 65534
         if _which_docker() is None:
             raise SandboxError(
                 "SANDBOX_UNAVAILABLE",
                 "Docker is not installed, so this file was not run and the install is blocked.",
             )
-        name = "virgil-gate-" + secrets.token_hex(4)
+        sample = "virgil-gate-" + secrets.token_hex(4)
+        sink = "virgil-gate-sink-" + secrets.token_hex(4)
         nonce = secrets.token_hex(16)
-        mode = "python" if pinned.detonation == "python" else "shell"
-        argv = build_docker_argv(
-            image=self.image,
-            staged_dir=pinned.staged_dir,
-            worker_path=str(WORKER_PATH),
-            sha256=pinned.sha256,
-            entry=pinned.entry_rel or "",
-            exec_mode=mode,
-            timeout_s=int(timeout_s),
-            uid=uid,
-            gid=gid,
+        sink_nonce = secrets.token_hex(16)
+        try:
+            self._start_sinkhole(sink, sink_nonce)
+            _hand_to_user(Path(pinned.staged_dir), uid, gid)
+            argv = build_docker_argv(
+                image=self.image,
+                staged_dir=pinned.staged_dir,
+                worker_path=str(WORKER_PATH),
+                sha256=pinned.sha256,
+                entry=pinned.entry_rel or "",
+                exec_mode="python",
+                timeout_s=int(timeout_s),
+                uid=uid,
+                gid=gid,
+                container_name=sample,
+                nonce=nonce,
+                network=sink,
+            )
+            stop = threading.Event()
+            too_big: list[bool] = []
+
+            def _watch() -> None:
+                root = Path(pinned.staged_dir)
+                while not stop.wait(0.2):
+                    if _tree_bytes(root) > MAX_TREE_BYTES:
+                        too_big.append(True)
+                        subprocess.run(
+                            ["docker", "kill", sample],
+                            timeout=10,
+                            shell=False,
+                            capture_output=True,
+                            env=_docker_env(),
+                            check=False,
+                        )
+                        return
+
+            watcher = threading.Thread(target=_watch, daemon=True)
+            watcher.start()
+            try:
+                code, out, err, timed_out, overflow = run_capped(
+                    argv, timeout=float(timeout_s) + 5.0, env=_docker_env(), cwd=None
+                )
+            finally:
+                stop.set()
+                watcher.join(timeout=2)
+            obs = self._finish(pinned, code, out, err, timed_out, overflow, nonce, sample)
+            if too_big:
+                obs.setdefault("dropped_findings", []).append(
+                    {"source": "sandbox", "severity": "block", "code": "TOO_LARGE", "detail": "work directory grew past the limit"}
+                )
+            self._judge_sinkhole(obs, sink, sink_nonce, code, timed_out)
+            return obs
+        finally:
+            _docker_rm(sample)
+            _docker_rm(sink)
+
+    def _start_sinkhole(self, name: str, nonce: str) -> None:
+        argv = build_sinkhole_argv(
+            image=self.sinkhole_image,
+            script_path=str(SINKHOLE_PATH),
             container_name=name,
             nonce=nonce,
         )
-        timed_out = False
         try:
-            code, out, err, timed_out, overflow = run_capped(
-                argv, timeout=float(timeout_s) + 5.0, env=_docker_env(), cwd=None
-            )
+            code, out, err, timed_out, _overflow = run_capped(argv, timeout=30.0, env=_docker_env(), cwd=None)
         except FileNotFoundError as exc:
             raise SandboxError("SANDBOX_UNAVAILABLE", "Docker is not installed, so nothing was run") from exc
-        return self._finish(pinned, code, out, err, timed_out, overflow, nonce, name)
+        if timed_out or code not in (0, None):
+            detail = (err or out).decode("utf-8", "replace").strip().splitlines()
+            tail = detail[-1][:180] if detail else "sinkhole did not start"
+            raise SandboxError("SANDBOX_UNAVAILABLE", f"Docker did not start the network log ({tail})")
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            ready, _attempts, error = _read_sinkhole(name, nonce)
+            if ready and not error:
+                return
+            time.sleep(0.1)
+        raise SandboxError("SANDBOX_UNAVAILABLE", "the network log did not become ready, so nothing was approved")
+
+    def _judge_sinkhole(self, obs: dict, name: str, nonce: str, code: int, timed_out: bool) -> None:
+        ready, attempts, error = _read_sinkhole(name, nonce)
+        if attempts:
+            current = [item for item in obs.get("network_attempts") or [] if isinstance(item, str)]
+            obs["network_attempts"] = list(dict.fromkeys([*current, *attempts]))[:30]
+        if not ready or error:
+            obs.setdefault("dropped_findings", []).append(
+                {
+                    "source": "sandbox",
+                    "severity": "block",
+                    "code": "SINKHOLE_FAILED",
+                    "detail": "the network log was not usable",
+                }
+            )
+        blocked = any(
+            isinstance(item, dict) and item.get("severity") == "block"
+            for item in obs.get("dropped_findings") or []
+        ) or bool(obs.get("files_outside_workdir")) or bool(obs.get("persistence"))
+        clean_exit = code in (0, None) and not timed_out and obs.get("exit_code") == 0 and not obs.get("timed_out")
+        unchanged = not obs.get("artifact_mutated") and obs.get("canary_ok") is True
+        self.host_attested = bool(ready and not attempts and not error and clean_exit and not blocked and unchanged)
 
     def _finish(self, pinned, code, out, err, timed_out, overflow, nonce, name) -> dict:
         if timed_out:

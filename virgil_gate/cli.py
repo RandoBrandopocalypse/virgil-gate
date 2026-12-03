@@ -1,7 +1,7 @@
 """Command line.
 
     python -m virgil_gate stage --contract C.json --request R.json [--as-of ISO]
-    python -m virgil_gate install check --artifact FILE [--runner audit --allow-weak-sandbox]
+    python -m virgil_gate install check --artifact FILE
     python -m virgil_gate install verify --artifact FILE --receipt receipt.json
 
 Exit codes:
@@ -16,6 +16,7 @@ The install commands never install and never run a shell command you pass in.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -29,12 +30,14 @@ from .canonical import InputError, load_json_file, parse_aware_utc
 from .gate import GAP_REQUIRED, REFUSED, STAGED, stage
 from .install_gate import check_install, verify_install
 from .install_limits import DEFAULT_TIMEOUT_S, DEFAULT_TTL_S
-from .install_sandbox import DEFAULT_DOCKER_IMAGE
+from .install_sandbox import DEFAULT_DOCKER_IMAGE, DEFAULT_SINKHOLE_IMAGE
 
 EXIT = {STAGED: 0, GAP_REQUIRED: 2, REFUSED: 3, "BLOCKED": 3}
 EXIT_INPUT_ERROR = 4
 DEFAULT_KEY_ENV = "VIRGIL_GATE_HMAC_KEY"
+_KEY_FD_ENV = "VIRGIL_GATE_KEY_FD"
 _KEY_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_SECRET_ENV = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL)", re.IGNORECASE)
 _KEY_ENV_DENY = {"PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "DOCKER_HOST", "DOCKER_CONTEXT"}
 
 
@@ -80,14 +83,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="install command text to reject or record. It is never run.")
     check.add_argument("--kind", default=None, help="optional: file, skill-folder, archive, wheel, or zip")
     check.add_argument("--sha256", default=None, help="expected sha256 of the file or folder fingerprint")
-    check.add_argument("--runner", default="docker", choices=("docker", "audit", "plugin"),
-                       help="docker (default, no network), audit (weaker Python checker), or plugin")
-    check.add_argument("--allow-weak-sandbox", action="store_true",
-                       help="let the Python audit checker run. It is easier to fool than Docker.")
+    check.add_argument("--runner", default="docker", choices=("docker", "plugin"),
+                       help="docker (default) or plugin")
     check.add_argument("--plugin-cmd", default=None, help="program that is the external sandbox (only with --trust-external-sandbox)")
     check.add_argument("--trust-external-sandbox", action="store_true",
                        help="run --plugin-cmd. You are trusting that program to report what it saw.")
-    check.add_argument("--image", default=DEFAULT_DOCKER_IMAGE, help="container image for --runner docker")
+    check.add_argument("--image", default=DEFAULT_DOCKER_IMAGE, help="digest-pinned container image for --runner docker")
+    check.add_argument("--sinkhole-image", default=DEFAULT_SINKHOLE_IMAGE,
+                       help="digest-pinned image that logs network attempts for --runner docker")
     check.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="seconds before the sandbox is a block")
     check.add_argument("--ttl", type=int, default=DEFAULT_TTL_S, help="seconds the approval stays valid (default 24 hours)")
     check.add_argument("--out", default=None, help="write the signed receipt JSON to this path")
@@ -137,8 +140,7 @@ def _cmd_stage(args) -> int:
     as_of = _utcnow() if args.as_of is None else parse_aware_utc(args.as_of, "--as-of")
     contract = load_json_file(args.contract)
     request = load_json_file(args.request)
-    key_text = os.environ.get(args.key_env)
-    hmac_key = key_text.encode("utf-8") if key_text else None
+    hmac_key = _read_key(args.key_env)
     result = stage(contract, request, as_of=as_of, hmac_key=hmac_key)
     print(json.dumps(result, indent=None if args.compact else 2, ensure_ascii=False))
     return EXIT[result["status"]]
@@ -160,20 +162,104 @@ def _ack(args) -> str | None:
 def _read_key(name: str) -> bytes | None:
     if not _KEY_ENV_NAME.match(name) or name in _KEY_ENV_DENY:
         raise InputError("BAD_ARGUMENTS", "that --key-env name is not allowed")
-    # Drop the key from the environment before any child can read /proc/self/environ.
+    # os.environ.pop does not change /proc/<pid>/environ. The entry point re-execs
+    # without the key and leaves the bytes in a pipe that is read only after children exit.
+    if os.environ.get(_KEY_FD_ENV):
+        return _take_key_fd()
     key_text = os.environ.pop(name, None)
     if name != DEFAULT_KEY_ENV:
         os.environ.pop(DEFAULT_KEY_ENV, None)
     return key_text.encode("utf-8") if key_text else None
 
 
+def _take_key_fd() -> bytes | None:
+    raw_fd = os.environ.get(_KEY_FD_ENV)
+    if not raw_fd:
+        return None
+    try:
+        fd = int(raw_fd)
+    except ValueError:
+        return None
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+        os.environ.pop(_KEY_FD_ENV, None)
+    data = b"".join(chunks)
+    return data or None
+
+
+def _key_env_from_argv(argv: list[str]) -> str:
+    name = DEFAULT_KEY_ENV
+    for index, item in enumerate(argv):
+        if item == "--key-env" and index + 1 < len(argv):
+            name = argv[index + 1]
+        elif item.startswith("--key-env="):
+            name = item.split("=", 1)[1]
+    return name
+
+
+def _lock_process() -> None:
+    """Stop other users, including this user, from reading this process's memory or fds."""
+    if os.name != "posix":
+        return
+    try:
+        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4
+    except (AttributeError, OSError, TypeError):
+        return
+
+
+def _reexec_without_key(argv: list[str]) -> None:
+    """Replace this process so /proc/self/environ does not contain the HMAC key.
+
+    The key stays in a pipe. Nothing reads that pipe until sandbox children are gone.
+    """
+    if os.environ.get(_KEY_FD_ENV):
+        try:
+            os.set_inheritable(int(os.environ[_KEY_FD_ENV]), False)
+        except (ValueError, OSError):
+            pass
+        _lock_process()
+        return
+    key_name = _key_env_from_argv(argv)
+    raw = os.environ.get(key_name)
+    if not raw:
+        return
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_inheritable(read_fd, True)
+        os.set_inheritable(write_fd, False)
+        payload = raw.encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(write_fd, view)
+            if written <= 0:
+                break
+            view = view[written:]
+    finally:
+        os.close(write_fd)
+    clean = {key: value for key, value in os.environ.items() if not _SECRET_ENV.search(key)}
+    clean.pop(key_name, None)
+    clean.pop(DEFAULT_KEY_ENV, None)
+    clean[_KEY_FD_ENV] = str(read_fd)
+    package_root = str(Path(__file__).resolve().parents[1])
+    pythonpath = clean.get("PYTHONPATH", "")
+    clean["PYTHONPATH"] = package_root if not pythonpath else package_root + os.pathsep + pythonpath
+    os.execvpe(sys.executable, [sys.executable, "-m", "virgil_gate", *argv], clean)
+
+
 def _cmd_install(args) -> int:
     as_of = _utcnow() if getattr(args, "as_of", None) is None else parse_aware_utc(args.as_of, "--as-of")
-    hmac_key = _read_key(args.key_env)
     if args.install_command == "check":
         if args.out and args.artifact and Path(args.out).resolve() == Path(args.artifact).resolve():
             raise InputError("BAD_ARGUMENTS", "--out must not be the artifact itself")
         plugin_argv = shlex.split(args.plugin_cmd, posix=True) if args.plugin_cmd else None
+        pending = bool(os.environ.get(_KEY_FD_ENV))
         result = check_install(
             artifact=args.artifact,
             command=args.install_text,
@@ -182,11 +268,13 @@ def _cmd_install(args) -> int:
             runner_name=args.runner,
             plugin_argv=plugin_argv,
             docker_image=args.image,
+            sinkhole_image=args.sinkhole_image,
             timeout_s=args.timeout,
             ttl_s=args.ttl,
             as_of=as_of,
-            hmac_key=hmac_key,
-            allow_weak=args.allow_weak_sandbox,
+            hmac_key=None,
+            key_pending=pending,
+            read_key=_take_key_fd if pending else None,
             trust_external=args.trust_external_sandbox,
         )
         if args.out and result.get("receipt") is not None:
@@ -197,6 +285,7 @@ def _cmd_install(args) -> int:
         if not args.artifact:
             raise InputError("BAD_ARGUMENTS", "verify needs --artifact")
         receipt = load_json_file(args.receipt)
+        hmac_key = _read_key(args.key_env)
         result = verify_install(
             artifact=args.artifact,
             receipt=receipt,
@@ -213,8 +302,10 @@ def _cmd_install(args) -> int:
 
 
 def main(argv=None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    _reexec_without_key(args_list)
     try:
-        args = build_parser().parse_args(argv)
+        args = build_parser().parse_args(args_list)
         if args.command == "stage":
             return _cmd_stage(args)
         if args.command == "install":

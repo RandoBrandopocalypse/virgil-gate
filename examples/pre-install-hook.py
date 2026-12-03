@@ -3,7 +3,7 @@
 
 Examples:
   export VIRGIL_GATE_HMAC_KEY='choose-a-long-random-string'
-  python3 examples/pre-install-hook.py check --artifact examples/samples/harmless_hello.py --runner audit --allow-weak-sandbox
+  python3 examples/pre-install-hook.py check --artifact examples/samples/docs_only_skill
   python3 examples/pre-install-hook.py verify --artifact examples/samples/harmless_hello.py --receipt receipt.json --ack-file ack.txt --require-ack
 
 A blocked result means do not install. A staged result means a person may install

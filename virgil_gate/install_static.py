@@ -133,6 +133,8 @@ _RULES: tuple[tuple[str, str, frozenset[str], re.Pattern[str]], ...] = (
     ),
 )
 
+_FENCE = re.compile(r"```[^\n`]*\n(.*?)```", re.DOTALL)
+_SPAN = re.compile(r"`([^`\n]{1,500})`")
 _EXEC_WORD = re.compile(r"\b(?:exec|eval)\s*\(", re.IGNORECASE)
 _NET_IMPORT = re.compile(
     r"\b(?:import\s+(?:socket|urllib|requests|http)|from\s+(?:socket|urllib|requests|http)\b|urlopen\s*\()",
@@ -205,6 +207,32 @@ def scan_command(command: str) -> list[dict]:
     return scan_text(command, filename="<command>", context="command")
 
 
+def scan_note_commands(text: str, *, filename: str) -> list[dict]:
+    """Apply shell command rules to fenced blocks, inline spans, and a whole SKILL.md.
+
+    Prose around those spans stays on the text rules. A skill note is what an
+    agent will follow, so the command rules cover the whole file.
+    """
+    chunks: list[str] = []
+    chunks.extend(match.group(1) for match in _FENCE.finditer(text))
+    chunks.extend(match.group(1) for match in _SPAN.finditer(text))
+    base = filename.replace("\\", "/").split("/")[-1].lower()
+    if base == "skill.md":
+        chunks.append(text)
+    found: list[dict] = []
+    seen: set[str] = set()
+    for chunk in chunks:
+        for item in scan_text(chunk, filename=filename, context="command"):
+            code = str(item.get("code"))
+            if code in seen:
+                continue
+            seen.add(code)
+            found.append(item)
+            if len(found) >= MAX_FINDINGS:
+                return found
+    return found
+
+
 def scan_bytes(data: bytes, *, filename: str) -> list[dict]:
     """Scan file bytes. Archives and binaries are not regex-scanned as if they were source."""
     kind = sniff_kind(data, filename)
@@ -216,6 +244,8 @@ def scan_bytes(data: bytes, *, filename: str) -> list[dict]:
         text = data.decode("utf-8", "replace")
     context = "python" if kind == "python" else "shell" if kind == "shell" else "text"
     findings = scan_text(text, filename=filename, context=context)
+    if context == "text":
+        findings.extend(scan_note_commands(text, filename=filename))
     if filename.replace("\\", "/").endswith(".json"):
         findings.extend(scan_json_text(text, filename=filename))
     return findings[:MAX_FINDINGS]

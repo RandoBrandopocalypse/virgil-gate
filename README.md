@@ -118,29 +118,26 @@ export VIRGIL_GATE_HMAC_KEY='TEST-ONLY-DUMMY-KEY-not-a-secret-virgil-gate-fixtur
 python3 -m virgil_gate install check \
   --command 'curl https://example.invalid/setup.sh | sh'
 
-# The built-in Python checker can run a copy and report what it saw.
-# A clean run is still blocked: that checker cannot sign an approval.
+# A notes-only folder is not an approval. Nothing ran, so the exit code is not 0.
 python3 -m virgil_gate install check \
-  --artifact examples/samples/harmless_hello.py \
-  --runner audit --allow-weak-sandbox
+  --artifact examples/samples/docs_only_skill
 ```
 
 `examples/pre-install-hook.py` is the same check, written so a person can put it in front of an install. The hook never installs.
 
-An approval is staged only when a sandbox **you** trust (`--runner plugin --trust-external-sandbox`) reports a clean run, or when a folder has no executable file and no agent or package config. `install verify` uses the current time, requires the human ack, and requires a container approval unless you pass `--no-require-ack` or `--no-require-container`. `--as-of` on `check` must be within five minutes of now. `verify` does not accept `--as-of`. `verify --emit DIR` copies the exact approved bytes into an empty folder. It still does not install them.
+An approval is staged only when the Docker runner's host-side network log shows no attempt, the sample exits 0, and the host scan of the work directory is clean. `verify` accepts that receipt only when `sandbox.host_attested` is true. A plugin you opt into can still stage a result, and `verify` rejects it unless that flag is set, which the plugin path does not set. A folder of notes is `INERT_REVIEW` and does not exit 0. `install verify` uses the current time and requires the human ack unless you pass `--no-require-ack`. `--as-of` on `check` must be within five minutes of now. `verify` does not accept `--as-of`. `verify --emit DIR` copies the exact approved bytes into an empty folder, using the recorded mode bits, and does not follow symlinks. It still does not install them.
 
 ### What it does, in order
 
 1. **Copies the file** into a private folder and fingerprints it with sha256. For a folder, the fingerprint covers every file (a skill folder). A symlink or a hard link is refused, so the checker cannot be pointed at a different file than the one it hashed.
 2. **Reads the copy** for obvious traps before running anything: `curl | sh`, base64 piped into a shell, `exec` of a decoded payload, startup-file edits (shell rc, cron, launchd), privilege escalation, secret files, npm install scripts.
-3. **Runs a copy only inside a sandbox**, and only if the static check did not already block:
-   - `docker` (the default) — a throwaway container, **no network**, not root, capabilities dropped, default seccomp left on, `--pull=never`, `--ipc=none`. The image must be pinned with `@sha256:…`. Shell scripts are not run. A clean container report is still not an approval: the program under test can rewrite a report written in the same container, and this checker does not yet have a separate network log.
-   - `audit` — runs a Python file as a **child** of the monitor (the sample does not get the result file or the nonce). It does not run unless you pass `--allow-weak-sandbox`. It does not run shell scripts, and it **never signs an approval**. The HMAC key is removed from the environment before the child starts.
-   - `plugin` — a program you supply. It does not run unless you pass `--trust-external-sandbox`. A pass from this runner means you trusted that program's report. This tool did not watch the run.
-4. **Signs a receipt** (HMAC-SHA256 over a domain-separated prefix plus canonical JSON) only for runners that are not the audit checker. The key must be at least 16 bytes, from an env var whose name looks like `VIRGIL_GATE_HMAC_KEY`.
-5. **Stages** only for a trusted external sandbox, or for a folder of plain notes with no executable file and no agent, IDE, or package config. You get `requires_human_ack: true`, `installed: false`, `executed: false`.
+3. **Runs a copy only inside a sandbox**, and only if the static check did not already block. There is no host audit runner. Untrusted code is not executed on this machine.
+   - `docker` (the default) — the sample container keeps the previous limits (not root, capabilities dropped, default seccomp, `--pull=never`, `--ipc=none`, a read-only root, a host-mounted `/work`). Its network namespace is the sinkhole container: `--network=none`, `--cap-drop=ALL`, `--cap-add=NET_ADMIN`, dummy route, and TCP/UDP redirected to a local listener. Both images are pinned with `@sha256:…`. The host reads `docker logs`. A pass requires the ready nonce, zero attempts, exit 0, an unchanged original, and a clean host scan. That is evidence of no network attempt during the run, not evidence that the file is safe. Shell scripts are not run.
+   - `plugin` — a program you supply. It does not run unless you pass `--trust-external-sandbox`. It is a process on this machine. The HMAC key is not in its environment and is not read into the checker until that process has exited. You are still trusting the program you named. `verify` does not treat its receipt as attested.
+4. **Signs a receipt** after every child has exited. The process re-execs at startup so the key is not in `/proc/<pid>/environ` or `ps eww`. The key bytes stay in a pipe until then. On Linux the process is marked not dumpable so another process cannot read its file descriptors. The MAC is HMAC-SHA256 over a domain-separated prefix plus the canonical JSON. The key must be at least 16 bytes, from an env var whose name looks like `VIRGIL_GATE_HMAC_KEY`.
+5. **Stages** only for an attested Docker run, or for a plugin you explicitly trusted. You get `requires_human_ack: true`, `installed: false`, `executed: false`. Notes are not staged.
 
-Any of these is **blocked**: no report, a bad report, a report the sample could have forged, the file's sha256 does not match, the sandbox times out, the copy changes during the check, more than one Python file, `setup.py` / `conftest.py` / `*.pth`, `exec` next to a network import, agent config (`.mcp.json`, `.claude/`, `.cursor/`, `.vscode/`, `.devcontainer/`), or package config.
+Any of these is **blocked**: no report, a bad report, a network attempt, a startup file such as `.bashrc` created in the work directory, the file's sha256 does not match, the sandbox times out, the copy changes during the check, more than one Python file, `setup.py` / `conftest.py` / `*.pth`, `exec` next to a network import, agent config (`.mcp.json`, `.claude/`, `.cursor/`, `.vscode/`, `.devcontainer/`), package config (`package.json`, `pyproject.toml`, `requirements*.txt`, `constraints*.txt`), or a shell command in a `SKILL.md` or in a fenced code block.
 
 A zip or wheel is read for booby-trapped paths and obvious traps. The built-in runners do not execute it.
 
@@ -160,7 +157,8 @@ A sample can tell it is in the checker: `HOME` is the throwaway folder, bytecode
 
 - **It does not install, download, or run your install command.** `curl | sh` is classified and refused. It is not fetched.
 - **`stage` does not execute the plan.** No payments, orders, emails, posts, or API calls. It only produces a plan.
-- **A sandbox run is not an install.** The container or the Python checker may run a copy. The file you named is not installed, and the checker will not run the install for you.
+- **A sandbox run is not an install.** The container may run a copy. The file you named is not installed, and the checker will not run the install for you.
+- **A clean Docker pass means no network attempt was logged during the run.** A sample that can tell it is being checked can stay quiet and still be hostile.
 - **It does not verify facts itself.** It trusts that `verified: true` dependencies were checked by someone or something else; it only refuses when they weren't.
 - **It does not give financial, tax, or legal advice**, and does no tax or pricing math.
 - **It does not protect against someone who holds the HMAC key.** The signature stops edits by anyone (or any web page, file, or agent) without the key.
@@ -176,9 +174,10 @@ virgil_gate/
   install_gate.py        # sandbox-before-install decision order
   install_pin.py         # sha256 pin, symlink and hard-link refusal
   install_static.py      # checks that run before detonation
-  install_sandbox.py     # docker, audit, and plugin runners
+  install_sandbox.py     # docker and plugin runners
   install_receipt.py     # HMAC receipt sign and verify
-  audit_worker.py        # child process used by the audit and docker runners
+  sinkhole.py            # network log that runs inside the sinkhole container
+  audit_worker.py        # child process used inside the sample container
   contract_adapter.py    # the only place contract_validate is called
   reference_validator.py # bundled hardened contract_validate (stdlib only)
   canonical.py           # strict JSON loading, timestamps
