@@ -77,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--as-of", default=None, help="ISO-8601 time WITH timezone. Default: current UTC time.")
         cmd.add_argument("--key-env", default=DEFAULT_KEY_ENV,
                          help=f"name of the env var holding the HMAC key (default {DEFAULT_KEY_ENV})")
+        cmd.add_argument("--key-file", default=None,
+                         help="read the HMAC key from this file instead of the environment")
+        cmd.add_argument("--key-fd", type=int, default=None,
+                         help="read the HMAC key from this inherited file descriptor (3 or higher), then close it")
         cmd.add_argument("--compact", action="store_true", help="print one-line JSON")
         cmd.add_argument("--artifact", default=None, help="file or folder to check (a skill folder is a folder)")
     # dest must not be "command": that name belongs to the subparser.
@@ -259,6 +263,79 @@ def _take_key_fd() -> bytes | None:
     return data or None
 
 
+def _read_key_file(path: str) -> bytes | None:
+    try:
+        return Path(path).read_bytes() or None
+    except OSError as exc:
+        raise InputError("FILE_UNREADABLE", f"cannot read key file: {exc.strerror}") from None
+
+
+def _read_inherited_fd(fd: int) -> bytes | None:
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 3:
+        raise InputError("BAD_ARGUMENTS", "--key-fd must be 3 or higher")
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError as exc:
+        raise InputError("FILE_UNREADABLE", f"cannot read --key-fd: {exc.strerror}") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks) or None
+
+
+def _explicit_key_from_argv(argv: list[str]) -> bytes | None:
+    """Key bytes from --key-file or --key-fd. None means those flags are absent."""
+    key_file: str | None = None
+    key_fd: str | None = None
+    saw = False
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--key-file" and index + 1 < len(argv):
+            key_file = argv[index + 1]
+            saw = True
+            index += 2
+            continue
+        if item.startswith("--key-file="):
+            key_file = item.split("=", 1)[1]
+            saw = True
+        elif item == "--key-fd" and index + 1 < len(argv):
+            key_fd = argv[index + 1]
+            saw = True
+            index += 2
+            continue
+        elif item.startswith("--key-fd="):
+            key_fd = item.split("=", 1)[1]
+            saw = True
+        index += 1
+    if not saw:
+        return None
+    if key_file is not None and key_fd is not None:
+        raise InputError("BAD_ARGUMENTS", "pass --key-file or --key-fd, not both")
+    if key_file is not None:
+        return _read_key_file(key_file)
+    if key_fd is None or not key_fd.isdigit():
+        raise InputError("BAD_ARGUMENTS", "--key-fd must be 3 or higher")
+    return _read_inherited_fd(int(key_fd))
+
+
+def _load_cli_key(args) -> bytes | None:
+    if _SIGNER is not None:
+        return _take_from_signer()
+    if getattr(args, "key_fd", None) is not None:
+        return _read_inherited_fd(args.key_fd)
+    if getattr(args, "key_file", None):
+        return _read_key_file(args.key_file)
+    return _read_key(args.key_env)
+
+
 def _key_env_from_argv(argv: list[str]) -> str:
     name = DEFAULT_KEY_ENV
     for index, item in enumerate(argv):
@@ -291,15 +368,16 @@ def _reexec_without_key(argv: list[str]) -> None:
         _lock_process()
         _arm_signer()
         return
+    explicit = _explicit_key_from_argv(argv)
     key_name = _key_env_from_argv(argv)
-    raw = os.environ.get(key_name)
+    raw = explicit if explicit is not None else os.environ.get(key_name)
     if not raw:
         return
     read_fd, write_fd = os.pipe()
     try:
         os.set_inheritable(read_fd, True)
         os.set_inheritable(write_fd, False)
-        payload = raw.encode("utf-8")
+        payload = raw if isinstance(raw, bytes) else raw.encode("utf-8")
         view = memoryview(payload)
         while view:
             written = os.write(write_fd, view)
@@ -328,7 +406,7 @@ def _cmd_install(args) -> int:
             pending = True
             reader = _take_from_signer
         else:
-            popped = _read_key(args.key_env)
+            popped = _load_cli_key(args)
             pending = popped is not None
             reader = lambda popped=popped: popped
         result = check_install(
@@ -356,7 +434,7 @@ def _cmd_install(args) -> int:
         if not args.artifact:
             raise InputError("BAD_ARGUMENTS", "verify needs --artifact")
         receipt = load_json_file(args.receipt)
-        hmac_key = _read_key(args.key_env)
+        hmac_key = _load_cli_key(args)
         result = verify_install(
             artifact=args.artifact,
             receipt=receipt,
@@ -374,8 +452,8 @@ def _cmd_install(args) -> int:
 
 def main(argv=None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    _reexec_without_key(args_list)
     try:
+        _reexec_without_key(args_list)
         args = build_parser().parse_args(args_list)
         if args.command == "stage":
             return _cmd_stage(args)

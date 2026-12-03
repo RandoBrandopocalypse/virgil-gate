@@ -442,15 +442,24 @@ def _docker_env() -> dict[str, str]:
     return env
 
 
+def _sha256_token(value: str) -> str | None:
+    if len(value) == len("sha256:") + 64 and value.startswith("sha256:") and all(
+        ch in "0123456789abcdef" for ch in value[7:]
+    ):
+        return value
+    return None
+
+
 def image_digest(image: str) -> str | None:
+    """A registry digest (``name@sha256:…``) or a local image id (``sha256:…``)."""
+    if not isinstance(image, str):
+        return None
+    bare = _sha256_token(image)
+    if bare is not None:
+        return bare
     if "@" not in image:
         return None
-    digest = image.split("@", 1)[1]
-    if len(digest) == len("sha256:") + 64 and digest.startswith("sha256:") and all(
-        ch in "0123456789abcdef" for ch in digest[7:]
-    ):
-        return digest
-    return None
+    return _sha256_token(image.split("@", 1)[1])
 
 
 def _uid_gid() -> tuple[int, int]:
@@ -614,20 +623,24 @@ def build_sinkhole_argv(*, image: str, script_path: str, container_name: str, no
     ]
 
 
-def _read_sinkhole(name: str, nonce: str) -> tuple[bool, list[str], bool]:
-    """Return (ready, attempts, error) from the sinkhole container's own logs."""
-    try:
-        code, out, err, timed_out, _overflow = run_capped(
-            ["docker", "logs", name], timeout=10.0, env=_docker_env(), cwd=None
-        )
-    except (OSError, SandboxError):
-        return False, [], True
-    if timed_out or code not in (0, None):
-        return False, [], True
+def _counter(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def parse_sinkhole_log(text: str, nonce: str, *, final: bool) -> tuple[bool, list[str], bool]:
+    """Read the sinkhole's own JSON lines.
+
+    ``final`` is after ``docker stop``. A finished log must include a counter
+    line and a flush line. A missing line, or a drop counter above zero, is not
+    a clean run.
+    """
     ready = False
     error = False
+    flushed = False
+    saw_counters = False
     attempts: list[str] = []
-    text = out.decode("utf-8", "replace") + "\n" + err.decode("utf-8", "replace")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -639,16 +652,57 @@ def _read_sinkhole(name: str, nonce: str) -> tuple[bool, list[str], bool]:
         if not isinstance(item, dict):
             continue
         event = item.get("event")
-        if event == "ready" and isinstance(item.get("nonce"), str) and hmac.compare_digest(item["nonce"], nonce):
+        item_nonce = item.get("nonce")
+        nonce_ok = isinstance(item_nonce, str) and hmac.compare_digest(item_nonce, nonce)
+        if event == "ready" and nonce_ok:
             ready = True
         elif event == "attempt":
             proto = str(item.get("proto") or "")
             dst = str(item.get("dst") or "")
             dport = item.get("dport")
             attempts.append(f"{proto} {dst}:{dport}"[:120])
+        elif event == "counters" and nonce_ok:
+            v4 = _counter(item.get("v4"))
+            v6 = _counter(item.get("v6"))
+            if v4 is None or v6 is None:
+                error = True
+            else:
+                saw_counters = True
+                if v4 != 0 or v6 != 0:
+                    attempts.append(f"filter v4={v4} v6={v6}"[:120])
+        elif event == "flush" and nonce_ok:
+            flushed = True
         elif event == "error":
             error = True
+    if final and (not saw_counters or not flushed):
+        error = True
     return ready, attempts[:30], error
+
+
+def _read_sinkhole(name: str, nonce: str, *, final: bool) -> tuple[bool, list[str], bool]:
+    """Return (ready, attempts, error) from the sinkhole container's own logs."""
+    try:
+        code, out, err, timed_out, _overflow = run_capped(
+            ["docker", "logs", name], timeout=10.0, env=_docker_env(), cwd=None
+        )
+    except (OSError, SandboxError):
+        return False, [], True
+    if timed_out or code not in (0, None):
+        return False, [], True
+    text = out.decode("utf-8", "replace") + "\n" + err.decode("utf-8", "replace")
+    return parse_sinkhole_log(text, nonce, final=final)
+
+
+def _docker_stop(name: str) -> None:
+    """SIGTERM the sinkhole so it can print counters, then wait for that flush."""
+    subprocess.run(
+        ["docker", "stop", "-t", "8", name],
+        timeout=20,
+        shell=False,
+        capture_output=True,
+        env=_docker_env(),
+        check=False,
+    )
 
 
 def _docker_rm(name: str) -> None:
@@ -806,14 +860,15 @@ class DockerRunner:
             raise SandboxError("SANDBOX_UNAVAILABLE", f"Docker did not start the network log ({tail})")
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            ready, _attempts, error = _read_sinkhole(name, nonce)
+            ready, _attempts, error = _read_sinkhole(name, nonce, final=False)
             if ready and not error:
                 return
             time.sleep(0.1)
         raise SandboxError("SANDBOX_UNAVAILABLE", "the network log did not become ready, so nothing was approved")
 
     def _judge_sinkhole(self, obs: dict, name: str, nonce: str, code: int, timed_out: bool) -> None:
-        ready, attempts, error = _read_sinkhole(name, nonce)
+        _docker_stop(name)
+        ready, attempts, error = _read_sinkhole(name, nonce, final=True)
         if attempts:
             current = [item for item in obs.get("network_attempts") or [] if isinstance(item, str)]
             obs["network_attempts"] = list(dict.fromkeys([*current, *attempts]))[:30]

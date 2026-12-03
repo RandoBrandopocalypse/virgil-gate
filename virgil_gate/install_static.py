@@ -208,6 +208,23 @@ def scan_command(command: str) -> list[dict]:
     return scan_text(command, filename="<command>", context="command")
 
 
+def _indented_blocks(text: str) -> list[str]:
+    """Markdown indented code: a run of lines that start with four spaces or a tab."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("    "):
+            current.append(line[4:])
+        elif line.startswith("\t"):
+            current.append(line[1:])
+        elif current:
+            blocks.append("\n".join(current))
+            current = []
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
 def scan_note_commands(text: str, *, filename: str) -> list[dict]:
     """Apply shell command rules to fenced blocks, inline spans, and a whole SKILL.md.
 
@@ -217,7 +234,11 @@ def scan_note_commands(text: str, *, filename: str) -> list[dict]:
     chunks: list[str] = []
     chunks.extend(match.group(1) for match in _FENCE.finditer(text))
     chunks.extend(match.group(1) for match in _SPAN.finditer(text))
+    chunks.extend(_indented_blocks(text))
     base = filename.replace("\\", "/").split("/")[-1].lower()
+    # SKILL.md is the instruction the agent follows, including its prose.
+    # Other notes are only scanned in code spans and blocks. Prose outside
+    # those blocks is not fully covered.
     if base == "skill.md":
         chunks.append(text)
     found: list[dict] = []

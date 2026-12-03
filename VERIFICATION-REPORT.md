@@ -32,8 +32,8 @@ Command: `python3 -W error::ResourceWarning -m unittest discover -s tests -t .`
 
 | Result | Count |
 |---|---|
-| Passed | 128 |
-| Skipped | 3 (2 sibling `source-check` checkout; 1 live Docker test unless `VIRGIL_GATE_LIVE_DOCKER=1`) |
+| Passed | 131 |
+| Skipped | 4 (2 sibling `source-check` checkout; 2 live Docker tests unless `VIRGIL_GATE_LIVE_DOCKER=1`) |
 | Failed | 0 |
 
 `tests/test_install_regressions.py` reproduces the review exploits through the stock CLI and expects a block:
@@ -58,7 +58,9 @@ The checker process does not hold the HMAC key in its environment or in memory w
 ## Known limits
 
 - An attested pass means the sinkhole logged no network attempt during the timeout, the sample exited 0, and the host scan was clean. It does not mean the file is safe. A sample that can tell it is being checked can do nothing and still pass.
-- Docker refuses `--dns` together with `--network=container`. The sinkhole writes `nameserver 127.0.0.1` and redirects every other TCP and UDP destination, which is how a query to any resolver is still logged.
+- Docker refuses `--dns` together with `--network=container`. The sinkhole writes `nameserver 127.0.0.1` and redirects TCP and UDP on IPv4 and IPv6. Anything else that is not loopback, including ICMP, hits a drop counter. The host runs `docker stop` before it reads the log, and a missing counter line, a missing flush line, or a nonzero counter is not a pass. IPv6 setup must succeed unless the kernel has `disable_ipv6=1`.
+- Prose in a note that is not a fenced block, an inline span, an indented code block, or the body of `SKILL.md` is not fully scanned.
+- `--key-file` and `--key-fd` keep the key out of the shell environment. If you still export it, that shell is an ancestor and this tool does not clear it. Windows does not re-exec.
 - The `/work` bind mount cannot take a tmpfs size cap. The host measures the tree during the run and kills the sample if it grows past the folder limit.
 - `verify --emit` copies the pinned bytes with the recorded permission bits and does not follow symlinks. The person can still swap a different file afterwards if they install from somewhere else.
 - On Windows, `O_NOFOLLOW` may be missing, so a folder there is walked by path. Junctions and reparse points are refused. Where `O_NOFOLLOW` is missing, the name is `lstat`ed before the open and `fstat`ed after, and a changed device or inode is refused. File bytes are read and written in binary mode. The Docker runner does not start there. A timed-out child is killed with `%SystemRoot%\System32\taskkill.exe`.

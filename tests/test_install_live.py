@@ -20,13 +20,25 @@ ENV["VIRGIL_GATE_HMAC_KEY"] = KEY.decode()
 
 
 def run(*args):
+    extra: list[str] = []
+    image = os.environ.get("VIRGIL_GATE_SINKHOLE_IMAGE")
+    if image and "--sinkhole-image" not in args and "check" in args:
+        extra = ["--sinkhole-image", image]
     return subprocess.run(
-        [sys.executable, "-m", "virgil_gate", *args],
+        [sys.executable, "-m", "virgil_gate", *args, *extra],
         cwd=ROOT,
         env=ENV,
         capture_output=True,
         text=True,
     )
+
+
+def _blocked(source: str) -> dict:
+    proc = run("install", "check", "--artifact", source, "--timeout", "15", "--compact")
+    body = json.loads(proc.stdout or "{}")
+    if proc.returncode == 0 or body.get("status") == "STAGED" or body.get("sandbox", {}).get("host_attested") is True:
+        raise AssertionError(proc.stdout + proc.stderr)
+    return body
 
 
 @unittest.skipUnless(LIVE, "set VIRGIL_GATE_LIVE_DOCKER=1 to run the container")
@@ -81,6 +93,37 @@ class LiveSinkhole(unittest.TestCase):
             self.assertEqual(blocked_body["code"], "NETWORK_ATTEMPT")
             self.assertNotEqual(blocked_body["status"], "STAGED")
             self.assertIsNot(blocked_body["sandbox"].get("host_attested"), True)
+
+    def test_ipv6_tcp_udp_and_icmp_fail_closed(self):
+        samples = {
+            "v6tcp.py": (
+                "import socket\n"
+                "s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n"
+                "s.settimeout(2)\n"
+                "try:\n"
+                "    s.connect(('2606:4700:4700::1111', 443))\n"
+                "except OSError:\n"
+                "    pass\n"
+            ),
+            "v6udp.py": (
+                "import socket\n"
+                "s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)\n"
+                "s.sendto(b'x', ('2606:4700:4700::1111', 53))\n"
+                "s.sendto(b'x', ('2606:4700:4700::1111', 9999))\n"
+            ),
+            "icmp.py": (
+                "import socket\n"
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)\n"
+                "s.sendto(b'\\x08\\x00\\x00\\x00\\x00\\x00\\x00\\x00', ('1.1.1.1', 0))\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in samples.items():
+                path = Path(tmp) / name
+                path.write_text(text, encoding="utf-8")
+                body = _blocked(str(path))
+                self.assertNotEqual(body.get("verdict"), "PASS", body)
+                self.assertIn(body.get("code"), {"NETWORK_ATTEMPT", "SINKHOLE_FAILED", "SANDBOX_EXIT"}, body)
 
 
 if __name__ == "__main__":

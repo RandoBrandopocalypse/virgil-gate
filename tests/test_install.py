@@ -157,10 +157,11 @@ class Pinning(unittest.TestCase):
                 second = pin_path(root)
                 try:
                     self.assertEqual(first.sha256, second.sha256)
-                    self.assertNotEqual(
-                        next(item["mode"] for item in first.manifest if item["path"] == "sub/a.txt"),
-                        next(item["mode"] for item in second.manifest if item["path"] == "sub/a.txt"),
-                    )
+                    if os.name != "nt":
+                        self.assertNotEqual(
+                            next(item["mode"] for item in first.manifest if item["path"] == "sub/a.txt"),
+                            next(item["mode"] for item in second.manifest if item["path"] == "sub/a.txt"),
+                        )
                 finally:
                     second.cleanup()
             finally:
@@ -843,6 +844,29 @@ class ModeBits(unittest.TestCase):
                 self.assertFalse(staged.is_symlink())
             finally:
                 pinned.cleanup()
+
+
+class SinkholeLog(unittest.TestCase):
+    def test_a_finished_log_needs_counters_and_a_flush(self):
+        from virgil_gate.install_sandbox import parse_sinkhole_log
+
+        nonce = "ab" * 16
+        ready = json.dumps({"event": "ready", "nonce": nonce})
+        clean = json.dumps({"event": "counters", "nonce": nonce, "v4": 0, "v6": 0})
+        dirty = json.dumps({"event": "counters", "nonce": nonce, "v4": 2, "v6": 0})
+        flush = json.dumps({"event": "flush", "nonce": nonce})
+        ok_ready, ok_attempts, ok_error = parse_sinkhole_log("\n".join([ready, clean, flush]), nonce, final=True)
+        self.assertTrue(ok_ready)
+        self.assertFalse(ok_attempts)
+        self.assertFalse(ok_error)
+        _ready, attempts, error = parse_sinkhole_log("\n".join([ready, dirty, flush]), nonce, final=True)
+        self.assertTrue(attempts)
+        self.assertFalse(error)
+        _ready, _attempts, missing = parse_sinkhole_log(ready, nonce, final=True)
+        self.assertTrue(missing)
+        waiting, _attempts, not_yet = parse_sinkhole_log(ready, nonce, final=False)
+        self.assertTrue(waiting)
+        self.assertFalse(not_yet)
 
 
 if __name__ == "__main__":

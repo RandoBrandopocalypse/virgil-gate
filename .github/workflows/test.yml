@@ -36,11 +36,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Pull the pinned sample and sinkhole images
+      - name: Pull the sample image and build the sinkhole image
         run: |
           docker pull python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
-          docker pull nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
-      - name: Harmless sample passes and a network call is blocked
+          docker build -f docker/sinkhole.Dockerfile -t virgil-gate-sinkhole .
+          echo "VIRGIL_GATE_SINKHOLE_IMAGE=$(docker image inspect virgil-gate-sinkhole --format '{{.Id}}')" >> "$GITHUB_ENV"
+      - name: Harmless sample passes and network calls are blocked
         env:
           VIRGIL_GATE_LIVE_DOCKER: "1"
         run: python -m unittest tests.test_install_live -v
