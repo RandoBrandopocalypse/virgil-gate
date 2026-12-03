@@ -1,0 +1,354 @@
+"""Pin an install artifact to the exact bytes that will be scanned and detonated.
+
+The copy in a private directory is what later steps read. Replacing the original path
+after the copy returns does not change the fingerprint. Symlinks, hard links, and path
+components that escape the tree are refused. File sha256 values are the plain digest of
+the bytes (the same value ``sha256sum`` prints). A directory fingerprint is the sha256 of
+a canonical manifest, because a folder is more than one file.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import stat
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .canonical import canonical_bytes
+from .install_limits import (
+    MANIFEST_VERSION,
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    MAX_PATH_CHARS,
+    MAX_TREE_BYTES,
+)
+from .install_static import sniff_kind
+
+_INERT_EXTENSIONS = {".md", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".csv"}
+_INERT_NAMES = {"LICENSE", "COPYING", "README", "NOTICE", "SKILL.md"}
+_DETONATIONS = ("python", "inert", "shell", "archive", "binary", "unsupported", "mixed", "unknown")
+
+
+class PinError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class PinnedArtifact:
+    kind: str
+    detonation: str
+    sha256: str
+    size: int
+    filename: str
+    staged_dir: str
+    entry_rel: str | None
+    manifest: list[dict]
+    file_hashes: dict[str, str]
+    _tmp: tempfile.TemporaryDirectory = field(repr=False)
+
+    def cleanup(self) -> None:
+        self._tmp.cleanup()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def manifest_sha256(manifest: list[dict]) -> str:
+    body = {"manifest": MANIFEST_VERSION, "files": manifest}
+    return sha256_bytes(canonical_bytes(body))
+
+
+def pin_path(path: str | Path, *, claimed_kind: str | None = None) -> PinnedArtifact:
+    src = Path(path)
+    if not src.exists():
+        raise PinError("FILE_UNREADABLE", f"cannot read {src.name}: no such file")
+    if src.is_symlink():
+        raise PinError("SYMLINK_REFUSED", "refusing to pin a symlink; pass the real file or folder")
+    tmp = tempfile.TemporaryDirectory(prefix="virgil-gate-")
+    try:
+        stage = Path(tmp.name) / "stage"
+        stage.mkdir(mode=0o700)
+        if src.is_dir():
+            pinned = _pin_tree(src, stage, tmp)
+        elif src.is_file():
+            pinned = _pin_file(src, stage, tmp)
+        else:
+            raise PinError("UNSAFE_FILE_TYPE", "only a regular file or a folder can be pinned")
+    except Exception:
+        tmp.cleanup()
+        raise
+    if claimed_kind is not None and claimed_kind != pinned.kind:
+        pinned.cleanup()
+        raise PinError(
+            "KIND_MISMATCH",
+            f"this artifact looks like {pinned.kind}, not {claimed_kind}",
+        )
+    if pinned.detonation not in _DETONATIONS:
+        pinned.cleanup()
+        raise PinError("UNKNOWN_CONTENT", "unhandled artifact kind")
+    return pinned
+
+
+def _pin_file(src: Path, stage: Path, tmp: tempfile.TemporaryDirectory) -> PinnedArtifact:
+    filename = _safe_basename(src.name)
+    data = _read_regular(src)
+    dest = stage / filename
+    _write_exclusive(dest, data)
+    digest = sha256_bytes(data)
+    kind_sniff = sniff_kind(data, filename)
+    detonation, entry = _detonation_for([(filename, data, kind_sniff)])
+    kind = _public_kind(detonation, folder=False)
+    return PinnedArtifact(
+        kind=kind,
+        detonation=detonation,
+        sha256=digest,
+        size=len(data),
+        filename=filename,
+        staged_dir=str(stage),
+        entry_rel=entry,
+        manifest=[{"path": filename, "sha256": digest, "size": len(data)}],
+        file_hashes={filename: digest},
+        _tmp=tmp,
+    )
+
+
+def _pin_tree(src: Path, stage: Path, tmp: tempfile.TemporaryDirectory) -> PinnedArtifact:
+    records: list[tuple[str, bytes, str]] = []
+    total = 0
+    for rel, data in _walk_tree(src):
+        total += len(data)
+        if total > MAX_TREE_BYTES:
+            raise PinError("TOO_LARGE", "folder is larger than the install gate allows")
+        dest = stage / rel
+        if _escapes(stage, dest):
+            raise PinError("PATH_TRAVERSAL", "folder member escapes the folder")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest.parent, 0o700)
+        _write_exclusive(dest, data)
+        records.append((rel, data, sniff_kind(data, rel)))
+    if not records:
+        raise PinError("UNKNOWN_CONTENT", "folder is empty")
+    records.sort(key=lambda item: item[0])
+    manifest = [{"path": rel, "sha256": sha256_bytes(data), "size": len(data)} for rel, data, _kind in records]
+    detonation, entry = _detonation_for(records)
+    return PinnedArtifact(
+        kind="skill-folder",
+        detonation=detonation,
+        sha256=manifest_sha256(manifest),
+        size=total,
+        filename=_safe_basename(src.name),
+        staged_dir=str(stage),
+        entry_rel=entry,
+        manifest=manifest,
+        file_hashes={item["path"]: item["sha256"] for item in manifest},
+        _tmp=tmp,
+    )
+
+
+def _walk_tree(src: Path):
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        kept: list[str] = []
+        for dirname in dirnames:
+            _reject_name(dirname)
+            child = Path(dirpath) / dirname
+            if child.is_symlink():
+                raise PinError("SYMLINK_REFUSED", "refusing a symlink inside the folder")
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in filenames:
+            _reject_name(filename)
+            child = Path(dirpath) / filename
+            rel = child.relative_to(src).as_posix()
+            if ".." in rel.split("/") or rel.startswith("/"):
+                raise PinError("PATH_TRAVERSAL", "folder member escapes the folder")
+            if len(rel) > MAX_PATH_CHARS:
+                raise PinError("UNSAFE_NAME", "path inside the folder is too long")
+            data = _read_regular(child)
+            count += 1
+            if count > MAX_FILES:
+                raise PinError("TOO_MANY_FILES", "folder has too many files")
+            yield rel, data
+
+
+def _read_regular(path: Path) -> bytes:
+    if path.is_symlink():
+        raise PinError("SYMLINK_REFUSED", "refusing to read a symlink")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        # ELOOP is what O_NOFOLLOW raises when the final component is a symlink.
+        if exc.errno == errno.ELOOP:
+            raise PinError("SYMLINK_REFUSED", "refusing to read a symlink") from None
+        raise PinError("FILE_UNREADABLE", f"cannot read {path.name}: {exc.strerror}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PinError("UNSAFE_FILE_TYPE", "only regular files can be pinned")
+        if st.st_nlink > 1:
+            raise PinError("HARDLINK_REFUSED", "refusing a hard link; the same bytes could also live elsewhere")
+        if st.st_size > MAX_FILE_BYTES:
+            raise PinError("TOO_LARGE", "file is larger than the install gate allows")
+        data = os.read(fd, MAX_FILE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_FILE_BYTES:
+        raise PinError("TOO_LARGE", "file is larger than the install gate allows")
+    return data
+
+
+def _write_exclusive(path: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path, flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise PinError("FILE_UNREADABLE", "could not finish writing the pinned copy")
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _safe_basename(name: str) -> str:
+    base = Path(name).name
+    _reject_name(base)
+    if base in {".", ".."}:
+        raise PinError("UNSAFE_NAME", "refusing a file name of . or ..")
+    return base
+
+
+def _reject_name(name: str) -> None:
+    if not name or name in {".", ".."}:
+        raise PinError("UNSAFE_NAME", "refusing an empty or dotted path component")
+    if any(ord(ch) < 32 or ch in {"/", "\\", "\x00"} for ch in name):
+        raise PinError("UNSAFE_NAME", "refusing a file name with a separator or control character")
+    if name.startswith("-"):
+        raise PinError("UNSAFE_NAME", "refusing a file name that starts with -")
+    if len(name) > MAX_PATH_CHARS:
+        raise PinError("UNSAFE_NAME", "file name is too long")
+
+
+def _escapes(root: Path, child: Path) -> bool:
+    try:
+        child.resolve().relative_to(root.resolve())
+    except ValueError:
+        return True
+    return False
+
+
+def _public_kind(detonation: str, *, folder: bool) -> str:
+    if folder:
+        return "skill-folder"
+    if detonation == "archive":
+        return "archive"
+    if detonation == "binary":
+        return "binary"
+    if detonation == "unsupported":
+        return "unsupported"
+    return "file"
+
+
+def _detonation_for(records: list[tuple[str, bytes, str]]) -> tuple[str, str | None]:
+    kinds = [kind for _rel, _data, kind in records]
+    if any(kind == "unsupported-archive" for kind in kinds):
+        return "unsupported", None
+    if any(kind == "binary" for kind in kinds):
+        return "binary", None
+    if any(kind == "archive" for kind in kinds):
+        return "archive", None
+    labeled = [(rel, _label_text(rel, kind)) for rel, _data, kind in records]
+    labels = [label for _rel, label in labeled]
+    if any(label == "unknown" for label in labels):
+        return "unknown", None
+    exec_labels = {label for label in labels if label in {"python", "shell"}}
+    if exec_labels == {"python", "shell"}:
+        return "mixed", None
+    if exec_labels == {"shell"}:
+        shells = [rel for rel, label in labeled if label == "shell"]
+        if len(shells) != 1:
+            return "mixed", None
+        return "shell", shells[0]
+    if exec_labels == {"python"}:
+        py = [rel for rel, label in labeled if label == "python"]
+        mains = [rel for rel in py if rel == "main.py" or rel.endswith("/main.py")]
+        if len(mains) == 1:
+            return "python", mains[0]
+        if len(py) == 1:
+            return "python", py[0]
+        return "python", None
+    if labels and all(label == "inert" for label in labels):
+        return "inert", None
+    return "unknown", None
+
+
+def _label_text(rel: str, sniff: str) -> str:
+    if sniff in {"python", "shell", "archive", "binary", "unsupported-archive"}:
+        return "python" if sniff == "python" else "shell" if sniff == "shell" else sniff
+    base = rel.split("/")[-1]
+    ext = Path(base).suffix.lower()
+    if base in _INERT_NAMES or ext in _INERT_EXTENSIONS:
+        return "inert"
+    return "unknown"
+
+
+def staged_bytes(pinned: PinnedArtifact, rel: str) -> bytes:
+    """Read one pinned file back. Refuses symlinks and reports a mutation if the digest moved."""
+    if rel not in pinned.file_hashes:
+        raise PinError("PATH_TRAVERSAL", "that path is not part of the pinned artifact")
+    path = Path(pinned.staged_dir) / rel
+    data = _read_regular(path)
+    if sha256_bytes(data) != pinned.file_hashes[rel]:
+        raise PinError("ARTIFACT_MUTATED", "pinned bytes changed before they were scanned")
+    return data
+
+
+def originals_problem(pinned: PinnedArtifact) -> str | None:
+    """Re-read the pinned bytes. A change, a new symlink, or a new hard link is a block."""
+    root = Path(pinned.staged_dir)
+    for rel, digest in pinned.file_hashes.items():
+        path = root / rel
+        if not path.exists() and not path.is_symlink():
+            return "ARTIFACT_MUTATED"
+        if path.is_symlink():
+            return "SYMLINK_REFUSED"
+        try:
+            st = path.lstat()
+        except OSError:
+            return "ARTIFACT_MUTATED"
+        if not stat.S_ISREG(st.st_mode):
+            return "UNSAFE_FILE_TYPE"
+        if st.st_nlink > 1:
+            return "HARDLINK_REFUSED"
+        try:
+            data = _read_regular(path)
+        except PinError as exc:
+            return exc.code
+        if sha256_bytes(data) != digest:
+            return "ARTIFACT_MUTATED"
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            if (Path(dirpath) / name).is_symlink():
+                return "SYMLINK_REFUSED"
+    return None
