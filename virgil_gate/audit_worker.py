@@ -426,7 +426,10 @@ def _copy_source(source: str, work: str) -> None:
             dest = os.path.join(work, rel)
             with open(src, "rb") as infile:
                 data = infile.read()
-            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_BINARY"):
+                flags |= os.O_BINARY
+            fd = os.open(dest, flags, 0o600)
             try:
                 os.write(fd, data)
             finally:
@@ -701,17 +704,26 @@ def main(argv: list[str] | None = None) -> int:
     original = b""
     if args.create_canary == "1" and args.canary:
         token = os.urandom(16)
-        fd = os.open(args.canary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(args.canary, flags, 0o600)
         try:
             os.write(fd, token)
         finally:
             os.close(fd)
     if args.canary and os.path.isfile(args.canary):
-        canary_fd = os.open(args.canary, os.O_RDONLY)
+        flags = os.O_RDONLY
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        canary_fd = os.open(args.canary, flags)
         original = os.read(canary_fd, 64)
         os.lseek(canary_fd, 0, os.SEEK_SET)
         state.protected.add(os.path.realpath(args.canary))
-    state.result_fd = os.open(args.result, os.O_RDWR | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    state.result_fd = os.open(args.result, flags, 0o600)
     state.protected.add(os.path.realpath(args.result))
     before = _existing_files(work)
     try:

@@ -59,7 +59,7 @@ The gate assumes the HMAC key is not in the environment while a child runs, and 
 - No built-in runner can approve a program it executed. Host file scans catch dropped files. They do not prove the sample made no network call. There is no sinkhole log. Until there is one, Docker and audit stay fail-closed on a clean run.
 - The audit child and the monitor are the same user id. A payload that can ptrace the monitor is outside the model this process split stops. Different uids need a container that is allowed to `setuid`, which `--cap-drop=ALL` prevents. The container is not asked to do that.
 - `verify --emit` copies the pinned bytes. The person can still swap a different file afterwards if they install from somewhere else.
-- On Windows, `O_NOFOLLOW` may be missing. The Docker runner does not start there.
+- On Windows, `O_NOFOLLOW` may be missing, so a folder there is walked by path. File bytes are read and written in binary mode, so Windows does not turn newlines into a different hash or stop a zip at byte `0x1a`. The Docker runner does not start there. A timed-out audit child is killed with its descendants so the staged folder can be removed.
 - Comments that contain `curl | sh` are still blocked on purpose.
 - Git history of this branch still contains the account local-part that finding 8 removed from the tree. Rewriting that history is pending the owner's decision. This change does not force-push.
 - A folder is opened with `O_NOFOLLOW` and walked from that file descriptor, so swapping the directory for a symlink after the first check does not change which tree is hashed. Files inside are opened with `O_NOFOLLOW` as well.

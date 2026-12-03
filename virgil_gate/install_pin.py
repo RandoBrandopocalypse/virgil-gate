@@ -13,6 +13,7 @@ import hashlib
 import os
 import stat
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,7 +57,17 @@ class PinnedArtifact:
     _tmp: tempfile.TemporaryDirectory = field(repr=False)
 
     def cleanup(self) -> None:
-        self._tmp.cleanup()
+        last: PermissionError | None = None
+        for _ in range(8):
+            try:
+                self._tmp.cleanup()
+                return
+            except PermissionError as exc:
+                # Windows can keep a directory locked for a moment after the child exits.
+                last = exc
+                time.sleep(0.05)
+        if last is not None:
+            raise last
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -72,11 +83,19 @@ def manifest_sha256(manifest: list[dict]) -> str:
     return sha256_bytes(canonical_bytes(body))
 
 
-def _open_nofollow(path: Path, *, directory: bool) -> int | None:
-    """Open path without following a final symlink. None means this is not a directory."""
-    flags = os.O_RDONLY
+def _open_flags(base: int) -> int:
+    """Binary, close-on-exec flags. Windows text mode would rewrite newlines and stop at byte 0x1a."""
+    flags = base
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    return flags
+
+
+def _open_nofollow(path: Path, *, directory: bool) -> int | None:
+    """Open path without following a final symlink. None means the caller should use the path."""
+    flags = _open_flags(os.O_RDONLY)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     if directory and hasattr(os, "O_DIRECTORY"):
@@ -86,7 +105,7 @@ def _open_nofollow(path: Path, *, directory: bool) -> int | None:
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise PinError("SYMLINK_REFUSED", "refusing to pin a symlink; pass the real file or folder") from None
-        if exc.errno == errno.ENOTDIR:
+        if directory:
             return None
         raise PinError("FILE_UNREADABLE", f"cannot read {path.name}: {exc.strerror}") from None
 
@@ -103,9 +122,13 @@ def pin_path(path: str | Path, *, claimed_kind: str | None = None) -> PinnedArti
         stage.mkdir(mode=0o700)
         dir_fd = _open_nofollow(src, directory=True)
         try:
-            if dir_fd is not None and stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            is_dir_handle = dir_fd is not None and stat.S_ISDIR(os.fstat(dir_fd).st_mode)
+            if dir_fd is not None and not is_dir_handle:
+                os.close(dir_fd)
+                dir_fd = None
+            if is_dir_handle or (src.is_dir() and not src.is_symlink()):
                 owned = dir_fd
-                dir_fd = None  # _pin_tree closes the fd
+                dir_fd = None  # _pin_tree closes the fd when it has one
                 pinned = _pin_tree(src, stage, tmp, dir_fd=owned)
             elif src.is_file() and not src.is_symlink():
                 if dir_fd is not None:
@@ -222,13 +245,11 @@ def _walk_from_fd(dir_fd: int):
         filenames.sort()
         for dirname in dirnames:
             _reject_name(dirname)
-            flags = os.O_RDONLY
+            flags = _open_flags(os.O_RDONLY)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             if hasattr(os, "O_DIRECTORY"):
                 flags |= os.O_DIRECTORY
-            if hasattr(os, "O_CLOEXEC"):
-                flags |= os.O_CLOEXEC
             try:
                 sub = os.open(dirname, flags, dir_fd=fd)
             except OSError as exc:
@@ -243,11 +264,9 @@ def _walk_from_fd(dir_fd: int):
             yield rel_dir + "/", None, stat.S_IMODE(os.fstat(fd).st_mode)
         for filename in list(filenames):
             _reject_name(filename)
-            flags = os.O_RDONLY
+            flags = _open_flags(os.O_RDONLY)
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
-            if hasattr(os, "O_CLOEXEC"):
-                flags |= os.O_CLOEXEC
             try:
                 file_fd = os.open(filename, flags, dir_fd=fd)
             except OSError as exc:
@@ -306,11 +325,9 @@ def _walk_tree(src: Path):
 def _read_regular(path: Path) -> bytes:
     if path.is_symlink():
         raise PinError("SYMLINK_REFUSED", "refusing to read a symlink")
-    flags = os.O_RDONLY
+    flags = _open_flags(os.O_RDONLY)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -343,11 +360,9 @@ def _read_regular(path: Path) -> bytes:
 
 
 def _write_exclusive(path: Path, data: bytes) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags = _open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
     fd = os.open(path, flags, 0o600)
     try:
         view = memoryview(data)

@@ -258,7 +258,10 @@ class StockCliExploits(unittest.TestCase):
             self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
             self.assertEqual(json.loads(proc.stdout)["code"], "SYMLINK_REFUSED")
             self.assertEqual(victim.read_text(encoding="utf-8"), "keep-me\n")
-            self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o644)
+            mode = stat.S_IMODE(victim.stat().st_mode)
+            self.assertNotEqual(mode, 0o600)
+            if os.name != "nt":
+                self.assertEqual(mode, 0o644)
 
     def test_account_local_part_is_not_stored_as_text(self):
         import hashlib

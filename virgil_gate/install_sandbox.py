@@ -239,6 +239,17 @@ def _kill(proc: subprocess.Popen) -> None:
         except (ProcessLookupError, PermissionError, OSError):
             proc.kill()
     else:
+        # Kill the checker and the sample it spawned. proc.kill() leaves the child
+        # running on Windows, and that child keeps the staged folder locked.
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            check=False,
+            timeout=5,
+        )
         proc.kill()
     try:
         proc.wait(timeout=5)
@@ -354,6 +365,8 @@ def _read_new(path: Path) -> bytes:
         flags |= os.O_NOFOLLOW
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
     fd = os.open(path, flags)
     try:
         chunks: list[bytes] = []
@@ -640,13 +653,13 @@ class DockerRunner:
 
     def detonate(self, pinned: PinnedArtifact, *, timeout_s: float) -> dict:
         self.calls += 1
-        if os.name == "nt":
-            raise SandboxError("SANDBOX_UNAVAILABLE", "the container runner in this build supports Linux and macOS hosts")
         # Shell is not traced. Exit code alone cannot prove it stayed off the network.
         if pinned.detonation == "shell":
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
             )
+        if os.name == "nt":
+            raise SandboxError("SANDBOX_UNAVAILABLE", "the container runner in this build supports Linux and macOS hosts")
         if pinned.detonation != "python" or not pinned.entry_rel:
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
