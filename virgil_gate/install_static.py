@@ -334,8 +334,12 @@ def scan_zip(path: str | Path) -> list[dict]:
             if info.file_size > MAX_MEMBER_BYTES or total + info.file_size > MAX_TREE_BYTES:
                 found.append(_finding("TOO_LARGE", "block", info.filename, None, "zip member is too large"))
                 break
-            with zf.open(info, "r") as handle:
-                data = handle.read(MAX_MEMBER_BYTES + 1)
+            try:
+                with zf.open(info, "r") as handle:
+                    data = handle.read(MAX_MEMBER_BYTES + 1)
+            except zipfile.BadZipFile:
+                found.append(_finding("ARCHIVE_UNREADABLE", "block", info.filename, None, "zip member could not be read"))
+                break
             if len(data) > MAX_MEMBER_BYTES:
                 found.append(_finding("TOO_LARGE", "block", info.filename, None, "zip member expanded too far"))
                 break

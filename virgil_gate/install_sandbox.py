@@ -6,7 +6,7 @@ pass bit that the gate will trust.
 * ``docker`` runs the artifact in a throwaway container with no network. This is
   the default. If Docker is missing, the install is blocked.
 * ``audit`` runs a Python file in a child process with an audit hook. It is weaker
-  than a container and will not stage an approval unless the caller opts in.
+  than a container. A clean audit report is not an approval.
 * ``plugin`` runs a program you supply (a cloud VM, a remote sandbox). It is not
   started unless you opt in, and its report is still judged by the gate.
 
@@ -25,7 +25,7 @@ import threading
 from pathlib import Path
 
 from .canonical import InputError, loads_strict
-from .install_limits import OBS_VERSION, OUTPUT_CAP
+from .install_limits import MAX_FILE_BYTES, OBS_VERSION, OUTPUT_CAP
 from .install_pin import PinnedArtifact, originals_problem, staged_bytes
 from .install_static import scan_bytes
 
@@ -352,9 +352,21 @@ def _read_new(path: Path) -> bytes:
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
     fd = os.open(path, flags)
     try:
-        return os.read(fd, 1024 * 1024)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise OSError("dropped file is larger than the install gate allows")
+            chunks.append(chunk)
+        return b"".join(chunks)
     finally:
         os.close(fd)
 
@@ -579,11 +591,11 @@ def build_docker_argv(
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,nodev,size=16m",
         "--tmpfs",
-        "/work:rw,nosuid,nodev,size=64m",
-        "--tmpfs",
         "/out:rw,noexec,nosuid,nodev,size=1m",
+        # Host directory, not a container tmpfs, so the host can scan files the sample creates.
+        # Shell is not executed, so a dropped binary is not started by /bin/sh.
         "-v",
-        f"{staged}:/artifact:ro",
+        f"{staged}:/work:rw",
         "-v",
         f"{worker}:/monitor/audit_worker.py:ro",
         "--workdir",
@@ -591,8 +603,6 @@ def build_docker_argv(
         image,
         "python",
         "/monitor/audit_worker.py",
-        "--source",
-        "/artifact",
         "--work",
         "/work",
         "--result",

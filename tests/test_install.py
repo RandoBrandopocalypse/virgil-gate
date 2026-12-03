@@ -603,6 +603,10 @@ class Receipts(unittest.TestCase):
 
 
 class DockerArgv(unittest.TestCase):
+    def setUp(self):
+        if os.name == "nt":
+            self.skipTest("the container runner is not used on Windows")
+
     def _argv(self, **overrides):
         params = dict(
             image="python:3.12-alpine",
@@ -634,6 +638,9 @@ class DockerArgv(unittest.TestCase):
         self.assertNotIn("--network=host", joined)
         self.assertNotIn("shell=True", joined)
         self.assertNotEqual(argv[0], "sh")
+        self.assertIn("/tmp/virgil-gate-stage:/work:rw", argv)
+        self.assertNotIn("/work:rw,nosuid,nodev,size=64m", argv)
+        self.assertNotIn("--source", argv)
 
     def test_rejects_injection_in_image_path_and_root(self):
         with self.assertRaises(SandboxError):

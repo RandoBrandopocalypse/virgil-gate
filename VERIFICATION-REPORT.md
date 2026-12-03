@@ -62,6 +62,8 @@ The gate assumes the HMAC key is not in the environment while a child runs, and 
 - On Windows, `O_NOFOLLOW` may be missing. The Docker runner does not start there.
 - Comments that contain `curl | sh` are still blocked on purpose.
 - Git history of this branch still contains the account local-part that finding 8 removed from the tree. Rewriting that history is pending the owner's decision. This change does not force-push.
+- A folder is opened with `O_NOFOLLOW` and walked from that file descriptor, so swapping the directory for a symlink after the first check does not change which tree is hashed. Files inside are opened with `O_NOFOLLOW` as well.
+- When Docker runs, the staged copy is mounted at `/work` on the host (not a container tmpfs). The host scans files created there with the full checker. `/tmp` and `/out` are `noexec`. Shell is not executed, so a binary dropped into `/work` is not started by `/bin/sh`.
 
 ## Leak scan
 
