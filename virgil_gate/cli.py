@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +34,8 @@ from .install_sandbox import DEFAULT_DOCKER_IMAGE
 EXIT = {STAGED: 0, GAP_REQUIRED: 2, REFUSED: 3, "BLOCKED": 3}
 EXIT_INPUT_ERROR = 4
 DEFAULT_KEY_ENV = "VIRGIL_GATE_HMAC_KEY"
+_KEY_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_KEY_ENV_DENY = {"PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "DOCKER_HOST", "DOCKER_CONTEXT"}
 
 
 def _utcnow() -> datetime:
@@ -90,21 +94,43 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--receipt", required=True, help="signed receipt JSON from install check")
     verify.add_argument("--ack", default=None, help="the receipt_sha256 a person copied, to record their yes")
     verify.add_argument("--ack-file", default=None, help="file containing the receipt_sha256")
-    verify.add_argument("--require-ack", action="store_true", help="a yes is required; without it the answer is blocked")
-    verify.add_argument("--require-container", action="store_true",
-                        help="reject approvals that did not come from the container runner")
+    verify.add_argument("--require-ack", action=argparse.BooleanOptionalAction, default=True,
+                        help="a yes is required (default). Pass --no-require-ack to check the receipt only.")
+    verify.add_argument("--require-container", action=argparse.BooleanOptionalAction, default=True,
+                        help="only a container approval verifies (default). Pass --no-require-container to allow another.")
+    verify.add_argument("--emit", default=None, help="copy the exact approved bytes into this empty folder. This does not install them.")
     return p
 
 
 def _atomic_write(path: str, text: str) -> None:
+    """Write the receipt without following a symlink, including a dangling one or a planted ``*.tmp``."""
     target = Path(path)
-    if target.exists() and target.is_symlink():
+    if os.path.islink(target):
         raise InputError("SYMLINK_REFUSED", "refusing to write a receipt through a symlink")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, target)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".virgil-receipt-", dir=parent)
+    try:
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise InputError("FILE_UNREADABLE", "could not finish writing the receipt")
+            view = view[written:]
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    try:
+        if os.path.islink(target):
+            raise InputError("SYMLINK_REFUSED", "refusing to write a receipt through a symlink")
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _cmd_stage(args) -> int:
@@ -131,10 +157,19 @@ def _ack(args) -> str | None:
     return None
 
 
+def _read_key(name: str) -> bytes | None:
+    if not _KEY_ENV_NAME.match(name) or name in _KEY_ENV_DENY:
+        raise InputError("BAD_ARGUMENTS", "that --key-env name is not allowed")
+    # Drop the key from the environment before any child can read /proc/self/environ.
+    key_text = os.environ.pop(name, None)
+    if name != DEFAULT_KEY_ENV:
+        os.environ.pop(DEFAULT_KEY_ENV, None)
+    return key_text.encode("utf-8") if key_text else None
+
+
 def _cmd_install(args) -> int:
-    as_of = _utcnow() if args.as_of is None else parse_aware_utc(args.as_of, "--as-of")
-    key_text = os.environ.get(args.key_env)
-    hmac_key = key_text.encode("utf-8") if key_text else None
+    as_of = _utcnow() if getattr(args, "as_of", None) is None else parse_aware_utc(args.as_of, "--as-of")
+    hmac_key = _read_key(args.key_env)
     if args.install_command == "check":
         if args.out and args.artifact and Path(args.out).resolve() == Path(args.artifact).resolve():
             raise InputError("BAD_ARGUMENTS", "--out must not be the artifact itself")
@@ -157,17 +192,19 @@ def _cmd_install(args) -> int:
         if args.out and result.get("receipt") is not None:
             _atomic_write(args.out, json.dumps(result["receipt"], indent=2, ensure_ascii=False) + "\n")
     elif args.install_command == "verify":
+        if args.as_of is not None:
+            raise InputError("CLOCK_SKEW", "verify uses the current time and does not accept --as-of")
         if not args.artifact:
             raise InputError("BAD_ARGUMENTS", "verify needs --artifact")
         receipt = load_json_file(args.receipt)
         result = verify_install(
             artifact=args.artifact,
             receipt=receipt,
-            as_of=as_of,
             hmac_key=hmac_key,
             ack=_ack(args),
             require_ack=args.require_ack,
             require_container=args.require_container,
+            emit_dir=args.emit,
         )
     else:
         raise InputError("BAD_ARGUMENTS", "install command must be check or verify")

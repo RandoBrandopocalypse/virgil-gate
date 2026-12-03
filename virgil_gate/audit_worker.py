@@ -595,9 +595,10 @@ def _emit(state: _State, stdout_result: bool) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="virgil-gate-audit-worker")
     parser.add_argument("--work", required=True)
-    parser.add_argument("--result", required=True)
-    parser.add_argument("--nonce", required=True)
-    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--role", default="monitor", choices=("monitor", "payload"))
+    parser.add_argument("--result", default="")
+    parser.add_argument("--nonce", default="")
+    parser.add_argument("--sha256", default="")
     parser.add_argument("--timeout", type=int, required=True)
     parser.add_argument("--exec", required=True, choices=("python", "shell", "inert", "refuse"))
     parser.add_argument("--entry", default="")
@@ -609,9 +610,75 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _payload_main(args) -> int:
+    """Run the sample. This process does not get the result file or the nonce."""
+    work = os.path.realpath(args.work)
+    os.chdir(work)
+    _scrub_env(work)
+    _limits(args.timeout)
+    state = _State()
+    state.work_real = work
+    state.read_roots = [work, os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
+    script = _safe_entry(work, args.entry)
+    _hide_modules()
+    globals()["subprocess"] = None
+    _install_hook(state)
+    _run_python(state, script, args.timeout)
+    sys.stdout.write(json.dumps({
+        "exit_code": state.exit_code,
+        "timed_out": state.timed_out,
+        "files_outside_workdir": state.files_outside,
+        "network_attempts": state.network,
+        "persistence": state.persistence,
+        "privilege_escalation": state.privilege,
+        "obfuscation": state.obfuscation,
+        "secrets_access": state.secrets,
+        "stdout_excerpt": state.stdout_excerpt,
+        "stderr_excerpt": state.stderr_excerpt,
+    }))
+    return 0
+
+
+def _merge_payload_report(state: _State, raw: str) -> None:
+    """Take block-only lists from the payload. A clean or forged report cannot clear them."""
+    try:
+        report = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        state.exit_code = 1
+        return
+    if not isinstance(report, dict):
+        state.exit_code = 1
+        return
+    for attr, key in (
+        ("files_outside", "files_outside_workdir"),
+        ("network", "network_attempts"),
+        ("persistence", "persistence"),
+        ("privilege", "privilege_escalation"),
+        ("obfuscation", "obfuscation"),
+        ("secrets", "secrets_access"),
+    ):
+        values = report.get(key) or []
+        if isinstance(values, list):
+            for item in values:
+                if isinstance(item, str):
+                    state.add(getattr(state, attr), item)
+    if report.get("timed_out") is True:
+        state.timed_out = True
+    code = report.get("exit_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        state.exit_code = code
+    state.stdout_excerpt = _excerpt(str(report.get("stdout_excerpt") or ""))
+    state.stderr_excerpt = _excerpt(str(report.get("stderr_excerpt") or ""))
+    state.detonated = True
+
+
 def main(argv: list[str] | None = None) -> int:
     sys.dont_write_bytecode = True
     args = _parser().parse_args(argv)
+    if args.role == "payload":
+        return _payload_main(args)
+    if not args.result or not args.nonce or not args.sha256:
+        return 2
     work = os.path.realpath(args.work)
     os.makedirs(work, mode=0o700, exist_ok=True)
     if args.source:
@@ -654,20 +721,42 @@ def main(argv: list[str] | None = None) -> int:
             state.detonated = False
             state.refuse = "NEEDS_CONTAINER"
         elif args.exec == "shell":
-            if args.inside_container != "1":
-                state.detonated = False
-                state.refuse = "NEEDS_CONTAINER"
-            else:
-                script = _safe_entry(work, args.entry)
-                _run_shell(state, script, work, args.timeout)
+            # A shell is not traced. Running it and trusting the exit code is not a pass.
+            state.detonated = False
+            state.refuse = "NOT_DETONATED"
         elif args.exec == "python":
-            script = _safe_entry(work, args.entry)
-            _hide_modules()
-            # The sample runs in this process and can see __main__ globals. Drop the
-            # subprocess module object before it starts so it cannot reuse it.
-            globals()["subprocess"] = None
-            _install_hook(state)
-            _run_python(state, script, args.timeout)
+            # The sample is a child. It does not receive --result, --nonce, or --canary.
+            payload_env = {
+                key: value
+                for key, value in os.environ.items()
+                if "KEY" not in key and "SECRET" not in key and "TOKEN" not in key
+            }
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-I", os.path.abspath(__file__),
+                        "--role", "payload",
+                        "--work", work,
+                        "--exec", "python",
+                        "--entry", args.entry,
+                        "--timeout", str(int(args.timeout)),
+                    ],
+                    cwd=work,
+                    env=payload_env,
+                    capture_output=True,
+                    timeout=max(1, int(args.timeout)) + 2,
+                    shell=False,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                state.timed_out = True
+                state.exit_code = 124
+                state.detonated = True
+            else:
+                state.exit_code = int(proc.returncode) if proc.returncode is not None else 1
+                _merge_payload_report(state, proc.stdout.decode("utf-8", "replace"))
+                if proc.returncode not in (0, None) and not state.timed_out:
+                    state.exit_code = int(proc.returncode)
         else:
             state.refuse = "NOT_DETONATED"
         _scan_created(state, work, before)

@@ -26,40 +26,23 @@ def run(*args, env=None):
 
 
 class InstallCli(unittest.TestCase):
-    def test_harmless_sample_stages_and_round_trips(self):
+    def test_harmless_sample_is_not_an_audit_pass(self):
         source = SAMPLES / "harmless_hello.py"
         before = source.read_bytes()
-        with tempfile.TemporaryDirectory() as tmp:
-            receipt_path = Path(tmp) / "receipt.json"
-            ack_path = Path(tmp) / "ack.txt"
-            checked = run(
-                "install", "check",
-                "--artifact", str(source),
-                "--runner", "audit",
-                "--allow-weak-sandbox",
-                "--as-of", AS_OF,
-                "--out", str(receipt_path),
-                "--compact",
-            )
-            self.assertEqual(checked.returncode, 0, checked.stderr + checked.stdout)
-            payload = json.loads(checked.stdout)
-            self.assertEqual(payload["status"], "STAGED")
-            self.assertIs(payload["installed"], False)
-            self.assertIs(payload["executed"], False)
-            self.assertEqual(source.read_bytes(), before)
-            self.assertFalse((source.parent / "note.txt").exists())
-            ack_path.write_text(payload["receipt_sha256"] + "\n", encoding="utf-8")
-            verified = run(
-                "install", "verify",
-                "--artifact", str(source),
-                "--receipt", str(receipt_path),
-                "--ack-file", str(ack_path),
-                "--require-ack",
-                "--as-of", AS_OF,
-                "--compact",
-            )
-            self.assertEqual(verified.returncode, 0, verified.stdout)
-            self.assertEqual(json.loads(verified.stdout)["code"], "RECEIPT_OK")
+        checked = run(
+            "install", "check",
+            "--artifact", str(source),
+            "--runner", "audit",
+            "--allow-weak-sandbox",
+            "--compact",
+        )
+        self.assertEqual(checked.returncode, 3, checked.stderr + checked.stdout)
+        payload = json.loads(checked.stdout)
+        self.assertEqual(payload["code"], "MONITOR_UNTRUSTED")
+        self.assertIsNone(payload["receipt"])
+        self.assertIs(payload["installed"], False)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertFalse((source.parent / "note.txt").exists())
 
     def test_malicious_samples_are_blocked_and_not_run(self):
         encoded = run(
@@ -67,7 +50,6 @@ class InstallCli(unittest.TestCase):
             "--artifact", str(SAMPLES / "malicious_encoded.py"),
             "--runner", "audit",
             "--allow-weak-sandbox",
-            "--as-of", AS_OF,
             "--compact",
         )
         self.assertEqual(encoded.returncode, 3, encoded.stdout)
@@ -77,7 +59,6 @@ class InstallCli(unittest.TestCase):
             "--artifact", str(SAMPLES / "malicious_runtime.py"),
             "--runner", "audit",
             "--allow-weak-sandbox",
-            "--as-of", AS_OF,
             "--compact",
         )
         self.assertEqual(runtime.returncode, 3, runtime.stdout)
@@ -117,7 +98,6 @@ class InstallCli(unittest.TestCase):
         proc = run(
             "install", "check",
             "--artifact", str(SAMPLES / "docs_only_skill"),
-            "--as-of", AS_OF,
             "--compact",
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

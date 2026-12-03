@@ -43,7 +43,7 @@ def _write(dirpath: Path, name: str, text: str) -> Path:
 class MemoryRunner:
     """Test double. Isolation is whatever the test claims; the gate still judges the report."""
 
-    def __init__(self, isolation="container", raw=None, error=None):
+    def __init__(self, isolation="external", raw=None, error=None):
         self.name = "memory"
         self.isolation = isolation
         self.raw = raw
@@ -72,7 +72,10 @@ def _check(path, runner=None, **kwargs):
         as_of=kwargs.pop("as_of", AS_OF),
         hmac_key=kwargs.pop("hmac_key", KEY),
         timeout_s=kwargs.pop("timeout_s", 5),
+        allow_clock_override=kwargs.pop("allow_clock_override", True),
     )
+    if "trust_external" not in kwargs and runner is not None and getattr(runner, "isolation", "") == "external":
+        params["trust_external"] = True
     params.update(kwargs)
     return check_install(**params)
 
@@ -371,7 +374,7 @@ class Decisions(unittest.TestCase):
             _write(root, "a.py", "print('a')\n")
             _write(root, "b.py", "print('b')\n")
             result = _check(root, runner=MemoryRunner())
-            self.assertEqual(result["code"], "ENTRYPOINT_AMBIGUOUS")
+            self.assertEqual(result["code"], "MULTIPLE_PYTHON")
             mixed = Path(tmp) / "mixed"
             _write(mixed, "main.py", "print('ok')\n")
             _write(mixed, "install.sh", "echo hello\n")
@@ -403,20 +406,15 @@ class AuditEndToEnd(unittest.TestCase):
         source = SAMPLES / "harmless_hello.py"
         before = source.read_bytes()
         result = _check(source, runner_name="audit", allow_weak=True)
-        self.assertEqual(result["status"], "STAGED", result)
-        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED", result)
+        self.assertEqual(result["code"], "MONITOR_UNTRUSTED")
+        self.assertIsNone(result["receipt"])
         self.assertIs(result["installed"], False)
         self.assertIs(result["executed"], False)
         self.assertEqual(result["artifact_sha256"], hashlib.sha256(before).hexdigest())
         self.assertEqual(source.read_bytes(), before)
         self.assertFalse((source.parent / "note.txt").exists())
-        self.assertIn("note.txt", result["sandbox"]["created_files"])
-        self.assertIn("hello", result["sandbox"]["stdout_excerpt"])
         self.assertNotIn(str(source.parent), json.dumps(result))
-        verified = verify_install(artifact=str(source), receipt=result["receipt"], as_of=AS_OF, hmac_key=KEY)
-        self.assertEqual(verified["status"], "STAGED")
-        self.assertEqual(verified["code"], "RECEIPT_OK")
-        self.assertIs(verified["installed"], False)
 
     def test_runtime_escape_and_socket_are_blocked(self):
         escape = _check(SAMPLES / "malicious_runtime.py", runner_name="audit", allow_weak=True)
@@ -426,7 +424,8 @@ class AuditEndToEnd(unittest.TestCase):
         socketed = _check(SAMPLES / "malicious_socket.py", runner_name="audit", allow_weak=True)
         self.assertEqual(socketed["code"], "NETWORK_ATTEMPT")
         skill = _check(SAMPLES / "harmless_skill", runner_name="audit", allow_weak=True)
-        self.assertEqual(skill["status"], "STAGED", skill)
+        self.assertEqual(skill["code"], "MONITOR_UNTRUSTED", skill)
+        self.assertIsNone(skill["receipt"])
         bad = _check(SAMPLES / "bad_skill", runner_name="audit", allow_weak=True)
         self.assertEqual(bad["code"], "PIPE_TO_SHELL")
 
@@ -507,7 +506,8 @@ class AuditEndToEnd(unittest.TestCase):
 
 class Receipts(unittest.TestCase):
     def _staged(self):
-        return _check(SAMPLES / "harmless_hello.py", runner_name="audit", allow_weak=True)
+        # A trusted external judge, not the audit worker. The audit worker cannot sign a pass.
+        return _check(SAMPLES / "harmless_hello.py", runner=MemoryRunner())
 
     def test_tamper_expiry_ack_and_container_flag(self):
         result = self._staged()
@@ -520,6 +520,8 @@ class Receipts(unittest.TestCase):
             hmac_key=KEY,
             ack=digest,
             require_ack=True,
+            require_container=False,
+            allow_clock_override=True,
         )
         self.assertEqual(ok["code"], "RECEIPT_OK")
         bad_ack = verify_install(
@@ -529,17 +531,25 @@ class Receipts(unittest.TestCase):
             hmac_key=KEY,
             ack="ab" * 32,
             require_ack=True,
+            require_container=False,
+            allow_clock_override=True,
         )
         self.assertEqual(bad_ack["code"], "ACK_MISMATCH")
         flipped = json.loads(json.dumps(receipt))
         flipped["signature"]["value"] = "0" + flipped["signature"]["value"][1:]
-        tampered = verify_install(artifact=str(SAMPLES / "harmless_hello.py"), receipt=flipped, as_of=AS_OF, hmac_key=KEY)
+        tampered = verify_install(
+            artifact=str(SAMPLES / "harmless_hello.py"), receipt=flipped, as_of=AS_OF, hmac_key=KEY,
+            allow_clock_override=True, require_container=False, require_ack=False,
+        )
         self.assertEqual(tampered["code"], "SIGNATURE_INVALID")
         later = verify_install(
             artifact=str(SAMPLES / "harmless_hello.py"),
             receipt=receipt,
             as_of=AS_OF + timedelta(days=2),
             hmac_key=KEY,
+            allow_clock_override=True,
+            require_container=False,
+            require_ack=False,
         )
         self.assertEqual(later["code"], "EXPIRED")
         strict = verify_install(
@@ -548,10 +558,15 @@ class Receipts(unittest.TestCase):
             as_of=AS_OF,
             hmac_key=KEY,
             require_container=True,
+            require_ack=False,
+            allow_clock_override=True,
         )
         self.assertEqual(strict["code"], "WEAK_SANDBOX")
         other = SAMPLES / "harmless.sh"
-        mismatch = verify_install(artifact=str(other), receipt=receipt, as_of=AS_OF, hmac_key=KEY)
+        mismatch = verify_install(
+            artifact=str(other), receipt=receipt, as_of=AS_OF, hmac_key=KEY,
+            allow_clock_override=True, require_container=False, require_ack=False,
+        )
         self.assertIn(mismatch["code"], {"HASH_MISMATCH", "KIND_MISMATCH"})
 
     def test_executed_true_is_rejected_even_with_a_matching_mac(self):
@@ -565,7 +580,10 @@ class Receipts(unittest.TestCase):
         }
         mac = hmac.new(KEY, canonical_bytes(body), hashlib.sha256).hexdigest()
         forged = dict(body, signature={"alg": SIG_ALG, "key_id": "env", "value": mac})
-        result = verify_install(artifact=str(SAMPLES / "harmless_hello.py"), receipt=forged, as_of=AS_OF, hmac_key=KEY)
+        result = verify_install(
+            artifact=str(SAMPLES / "harmless_hello.py"), receipt=forged, as_of=AS_OF, hmac_key=KEY,
+            allow_clock_override=True, require_container=False, require_ack=False,
+        )
         self.assertEqual(result["code"], "SIGNATURE_INVALID")
 
     def test_sign_helper_forces_executed_false(self):
@@ -717,8 +735,9 @@ class PluginAndLeak(unittest.TestCase):
             re.compile(r"[A-Za-z0-9._%+-]+@gmail\.com", re.I),
             re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
             re.compile(r"BEGIN OPENSSH PRIVATE KEY\s+[A-Za-z0-9+/=]{20}"),
-            re.compile(r"brandon\.c\.becerra", re.I),
         )
+        # sha256 of an account local-part. The plaintext is not stored in this tree.
+        forbidden = "94a17b86e3b9fb467a5f2fc1502f393fba28e6e82b23c0862aee9a261f8788bf"
         for path in ROOT.rglob("*"):
             if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
                 continue
@@ -730,6 +749,9 @@ class PluginAndLeak(unittest.TestCase):
                 continue
             for pattern in patterns:
                 self.assertIsNone(pattern.search(text), f"{path} matched {pattern.pattern}")
+            for token in re.findall(r"[A-Za-z0-9._%+-]{6,}", text):
+                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                self.assertNotEqual(digest, forbidden, path)
 
 
 class ModeBits(unittest.TestCase):

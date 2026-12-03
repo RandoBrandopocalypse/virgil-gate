@@ -20,23 +20,27 @@ that weaker receipt.
 """
 from __future__ import annotations
 
+import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import DISCLAIMER, __version__
 from .canonical import InputError, iso_z, parse_aware_utc
 from .install_limits import (
+    CLOCK_SKEW_S,
     DEFAULT_TIMEOUT_S,
     DEFAULT_TTL_S,
     MAX_COMMAND_CHARS,
     MAX_FILE_BYTES,
     MAX_TIMEOUT_S,
     MAX_TTL_S,
+    MIN_KEY_BYTES,
     MIN_TIMEOUT_S,
     MIN_TTL_S,
     RECEIPT_VERSION,
 )
-from .install_pin import PinError, PinnedArtifact, pin_path, staged_bytes
+from .install_pin import PinError, PinnedArtifact, config_blocks, pin_path, staged_bytes
 from .install_receipt import (
     ReceiptError,
     command_sha256,
@@ -71,6 +75,10 @@ _STRUCTURAL = {
     "unsupported": ("UNSUPPORTED_ARCHIVE", "This archive type is not unpacked. Unpack it yourself and check the folder."),
     "unknown": ("UNKNOWN_CONTENT", "A file in this artifact is not a kind of file the checker accepts."),
     "mixed": ("MIXED_EXECUTABLES", "This folder mixes scripts of different kinds. Split them and check each one."),
+    "multiple-python": (
+        "MULTIPLE_PYTHON",
+        "This folder has more than one Python file. The checker will not run one of them and skip the rest.",
+    ),
 }
 _PLAIN = {
     "PASS": "The checks finished without a blocked behavior. Nothing was installed. A person still has to agree.",
@@ -101,7 +109,21 @@ _PLAIN = {
     "SANDBOX_UNAVAILABLE": "No sandbox was available, so nothing was run and the install is blocked.",
     "NOT_DETONATED": "The file was not executed in a sandbox, so it cannot be approved.",
     "NEEDS_CONTAINER": "This file needs the container runner. The Python checker will not run shell scripts.",
-    "WEAK_SANDBOX": "The Python checker is weaker than a container, and it was not allowed to run. Nothing was installed.",
+    "WEAK_SANDBOX": "This approval did not come from a container the checker controlled. Nothing was installed.",
+    "MONITOR_UNTRUSTED": (
+        "The program under test can rewrite the sandbox's own report, and there is no separate network log. "
+        "That cannot be an approval. Nothing was installed."
+    ),
+    "IMAGE_NOT_PINNED": "The container image is not pinned by sha256 digest, so it was not run.",
+    "EXEC_NETWORK": "This file uses exec or eval next to a network import. It was not run.",
+    "INSTALLER_FILE": "setup.py, conftest.py, or a .pth file is an installer entrypoint. It was not run.",
+    "AGENT_CONFIG": "This folder contains agent, IDE, or editor config that can run code. It was not approved.",
+    "PACKAGE_CONFIG": "package.json or pyproject.toml can run code at install time. It was not approved.",
+    "MULTIPLE_PYTHON": "This folder has more than one Python file. The checker will not run just one of them.",
+    "CLOCK_SKEW": "The time on this approval is too far from the current time.",
+    "TTL_TOO_LONG": "This approval is valid for longer than the checker allows.",
+    "KEY_TOO_SHORT": "The HMAC key is shorter than 16 bytes, so nothing was signed.",
+    "FUTURE_RECEIPT": "This approval says it was checked in the future.",
     "EXTERNAL_UNTRUSTED": "An external sandbox is not used unless you pass --trust-external-sandbox. Nothing was run.",
     "KEY_MISSING": "No HMAC key was set, so a pass cannot be signed. Nothing was run.",
     "ARTIFACT_REQUIRED": "There is no file to fingerprint. Pass the downloaded file or folder. The command was not run.",
@@ -176,6 +198,28 @@ def _aware(as_of: datetime) -> datetime:
     return as_of.astimezone(timezone.utc)
 
 
+def _reject_skew(as_of: datetime) -> None:
+    delta = abs((as_of - datetime.now(timezone.utc)).total_seconds())
+    if delta > CLOCK_SKEW_S:
+        raise InputError("CLOCK_SKEW", "as_of is more than 5 minutes from the current time")
+
+
+_SECRET_ENV = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL)", re.IGNORECASE)
+
+
+def _pop_secret_env() -> dict[str, str]:
+    """Take secrets out of this process's environment before a child can read /proc/pid/environ."""
+    saved: dict[str, str] = {}
+    for key in list(os.environ):
+        if _SECRET_ENV.search(key):
+            saved[key] = os.environ.pop(key)
+    return saved
+
+
+def _restore_env(saved: dict[str, str]) -> None:
+    os.environ.update(saved)
+
+
 def _redact(text: str) -> str:
     try:
         home = str(Path.home())
@@ -205,6 +249,10 @@ def _scan_pinned(pinned: PinnedArtifact) -> list[dict]:
                 "detail": _plain("ENTRYPOINT_AMBIGUOUS"),
                 "path": pinned.filename,
             }
+        )
+    for code, rel in config_blocks(list(pinned.file_hashes) + [item.get("path", "") for item in pinned.manifest]):
+        findings.append(
+            {"source": "static", "severity": "block", "code": code, "detail": _plain(code), "path": rel}
         )
     return findings
 
@@ -297,8 +345,11 @@ def check_install(
     hmac_key: bytes | None,
     allow_weak: bool = False,
     trust_external: bool = False,
+    allow_clock_override: bool = False,
 ) -> dict:
     as_of = _aware(as_of)
+    if not allow_clock_override:
+        _reject_skew(as_of)
     if timeout_s < MIN_TIMEOUT_S or timeout_s > MAX_TIMEOUT_S:
         raise InputError("BAD_ARGUMENTS", f"timeout must be between {MIN_TIMEOUT_S} and {MAX_TIMEOUT_S} seconds")
     if ttl_s < MIN_TTL_S or ttl_s > MAX_TTL_S:
@@ -442,64 +493,70 @@ def check_install(
                 sandbox_meta={"runner": active_name, "isolation": str(isolation), "ran": False, "monitor": ""},
                 timeout_s=timeout_s,
             )
+        hidden = _pop_secret_env()
         try:
-            raw = active.detonate(pinned, timeout_s=float(timeout_s))
-        except SandboxError as exc:
-            # Unavailable means the sandbox never started. Do not tell the person it ran.
-            started = exc.code not in {"SANDBOX_UNAVAILABLE", "REFUSING_ROOT", "UNSAFE_IMAGE", "UNSAFE_PATH"}
-            return _finish(
-                status="BLOCKED",
-                verdict="FAIL",
-                reasons=[exc.code],
-                as_of=as_of,
-                ttl_s=ttl_s,
-                hmac_key=hmac_key,
+            try:
+                raw = active.detonate(pinned, timeout_s=float(timeout_s))
+            except SandboxError as exc:
+                # Unavailable means the sandbox never started. Do not tell the person it ran.
+                started = exc.code not in {"SANDBOX_UNAVAILABLE", "REFUSING_ROOT", "UNSAFE_IMAGE", "UNSAFE_PATH"}
+                return _finish(
+                    status="BLOCKED",
+                    verdict="FAIL",
+                    reasons=[exc.code],
+                    as_of=as_of,
+                    ttl_s=ttl_s,
+                    hmac_key=hmac_key,
+                    pinned=pinned,
+                    command_text=command_text,
+                    static=static,
+                    obs=None,
+                    sandbox_meta={"runner": active_name, "isolation": isolation, "ran": started, "monitor": ""},
+                    timeout_s=timeout_s,
+                    reason=str(exc),
+                )
+            if isinstance(raw, dict):
+                # Host scan is the evidence. A report written by the payload cannot erase it.
+                _merge_host(raw, pinned)
+            try:
+                obs, problems = normalize_observation(raw, expected_sha=pinned.sha256)
+            except SandboxError as exc:
+                return _finish(
+                    status="BLOCKED",
+                    verdict="FAIL",
+                    reasons=[exc.code],
+                    as_of=as_of,
+                    ttl_s=ttl_s,
+                    hmac_key=hmac_key,
+                    pinned=pinned,
+                    command_text=command_text,
+                    static=static,
+                    obs=None,
+                    sandbox_meta={"runner": active_name, "isolation": isolation, "ran": True, "monitor": ""},
+                    timeout_s=timeout_s,
+                    reason=str(exc),
+                )
+            return _decide(
                 pinned=pinned,
                 command_text=command_text,
                 static=static,
-                obs=None,
-                sandbox_meta={"runner": active_name, "isolation": isolation, "ran": started, "monitor": ""},
-                timeout_s=timeout_s,
-                reason=str(exc),
-            )
-        if isinstance(raw, dict):
-            _merge_host(raw, pinned)
-        try:
-            obs, problems = normalize_observation(raw, expected_sha=pinned.sha256)
-        except SandboxError as exc:
-            return _finish(
-                status="BLOCKED",
-                verdict="FAIL",
-                reasons=[exc.code],
+                obs=obs,
+                problems=problems,
+                sandbox_meta={
+                    "runner": active_name,
+                    "isolation": isolation,
+                    "ran": True,
+                    "monitor": obs.get("monitor", ""),
+                    "host_attested": False,
+                },
                 as_of=as_of,
                 ttl_s=ttl_s,
                 hmac_key=hmac_key,
-                pinned=pinned,
-                command_text=command_text,
-                static=static,
-                obs=None,
-                sandbox_meta={"runner": active_name, "isolation": isolation, "ran": True, "monitor": ""},
                 timeout_s=timeout_s,
-                reason=str(exc),
+                inert=False,
             )
-        return _decide(
-            pinned=pinned,
-            command_text=command_text,
-            static=static,
-            obs=obs,
-            problems=problems,
-            sandbox_meta={
-                "runner": active_name,
-                "isolation": isolation,
-                "ran": True,
-                "monitor": obs.get("monitor", ""),
-            },
-            as_of=as_of,
-            ttl_s=ttl_s,
-            hmac_key=hmac_key,
-            timeout_s=timeout_s,
-            inert=False,
-        )
+        finally:
+            _restore_env(hidden)
     finally:
         if pinned is not None:
             pinned.cleanup()
@@ -520,6 +577,13 @@ def _merge_host(raw: dict, pinned: PinnedArtifact) -> None:
         raw["files_inside_workdir"] = list(dict.fromkeys([*existing, *created]))[:30]
 
 
+def _external_pass_reason() -> str:
+    return (
+        "The external sandbox you named reported a clean run. This tool did not watch that run. "
+        "Nothing was installed. A person still has to agree."
+    )
+
+
 def _decide(
     *,
     pinned: PinnedArtifact,
@@ -538,7 +602,21 @@ def _decide(
     sandbox_meta = dict(sandbox_meta)
     if sandbox_meta.get("isolation") != "inert-inspect":
         sandbox_meta["ran"] = bool(obs.get("detonated"))
-    if reasons:
+    # The payload can rewrite an in-process or container report, and there is no
+    # separate network log on the host. A clean report from those runners is not a pass.
+    if (
+        not reasons
+        and not inert
+        and sandbox_meta.get("isolation") in {"subprocess-audit", "container"}
+        and not sandbox_meta.get("host_attested")
+    ):
+        reasons = ["MONITOR_UNTRUSTED"]
+    if not reasons and inert:
+        reasons = ["INERT_OK"]
+    if not reasons:
+        reasons = ["PASS"]
+    blocked = reasons[0] not in {"PASS", "INERT_OK"}
+    if blocked:
         return _finish(
             status="BLOCKED",
             verdict="FAIL",
@@ -554,6 +632,7 @@ def _decide(
             timeout_s=timeout_s,
         )
     code = "INERT_OK" if inert else "PASS"
+    reason = _external_pass_reason() if sandbox_meta.get("isolation") == "external" and code == "PASS" else None
     return _finish(
         status="STAGED",
         verdict="PASS",
@@ -567,6 +646,7 @@ def _decide(
         obs=obs,
         sandbox_meta=sandbox_meta,
         timeout_s=timeout_s,
+        reason=reason,
     )
 
 
@@ -574,14 +654,24 @@ def verify_install(
     *,
     artifact: str,
     receipt: dict,
-    as_of: datetime,
+    as_of: datetime | None = None,
     hmac_key: bytes | None,
     ack: str | None = None,
-    require_ack: bool = False,
-    require_container: bool = False,
+    require_ack: bool = True,
+    require_container: bool = True,
+    allow_clock_override: bool = False,
+    emit_dir: str | None = None,
 ) -> dict:
-    """Confirm a signed approval still matches this exact file. This does not install it."""
-    as_of = _aware(as_of)
+    """Confirm a signed approval still matches this exact file. This does not install it.
+
+    The clock is the real current time. ``as_of`` is accepted only when
+    ``allow_clock_override`` is set, which the CLI never does.
+    """
+    if as_of is not None and not allow_clock_override:
+        raise InputError("CLOCK_SKEW", "verify uses the current time and does not accept --as-of")
+    as_of = _aware(as_of) if as_of is not None else datetime.now(timezone.utc)
+    if not allow_clock_override:
+        _reject_skew(as_of)
     if not hmac_key:
         return _verify_result("BLOCKED", ["KEY_MISSING"], as_of, artifact_sha=None)
     try:
@@ -598,6 +688,14 @@ def verify_install(
         return _verify_result("BLOCKED", ["SCHEMA_ERROR"], as_of, artifact_sha=None, reason=str(exc))
     if expires <= as_of:
         return _verify_result("BLOCKED", ["EXPIRED"], as_of, artifact_sha=None)
+    try:
+        receipt_as_of = parse_aware_utc(body.get("as_of"), "as_of")
+    except InputError as exc:
+        return _verify_result("BLOCKED", ["SCHEMA_ERROR"], as_of, artifact_sha=None, reason=str(exc))
+    if (receipt_as_of - as_of).total_seconds() > CLOCK_SKEW_S:
+        return _verify_result("BLOCKED", ["FUTURE_RECEIPT"], as_of, artifact_sha=None)
+    if (expires - receipt_as_of).total_seconds() > MAX_TTL_S:
+        return _verify_result("BLOCKED", ["TTL_TOO_LONG"], as_of, artifact_sha=None)
     sandbox = body.get("sandbox") if isinstance(body.get("sandbox"), dict) else {}
     isolation = sandbox.get("isolation")
     if require_container and isolation != "container":
@@ -630,6 +728,8 @@ def verify_install(
                 ack_norm = None
             if not hashes_equal(ack_norm, digest):
                 return _verify_result("BLOCKED", ["ACK_MISMATCH"], as_of, artifact_sha=pinned.sha256, receipt_digest=digest)
+        if emit_dir:
+            _emit_pinned(pinned, emit_dir)
         return _verify_result(
             "STAGED",
             ["RECEIPT_OK"],
@@ -640,6 +740,30 @@ def verify_install(
         )
     finally:
         pinned.cleanup()
+
+
+def _emit_pinned(pinned: PinnedArtifact, emit_dir: str) -> None:
+    """Copy the exact pinned bytes into a new folder. This still does not install them."""
+    dest = Path(emit_dir)
+    if dest.is_symlink() or os.path.islink(dest):
+        raise InputError("SYMLINK_REFUSED", "refusing to emit through a symlink")
+    dest.mkdir(parents=True, exist_ok=True)
+    if any(dest.iterdir()):
+        raise InputError("BAD_ARGUMENTS", "emit directory must be empty")
+    for rel in sorted(pinned.file_hashes):
+        target = dest / rel
+        if os.path.islink(target) or ".." in rel.split("/"):
+            raise InputError("SYMLINK_REFUSED", "refusing an unsafe emit path")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = staged_bytes(pinned, rel)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(target, flags, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
 
 
 def _merge_static_reasons(reasons: list[str]) -> list[str]:
@@ -662,12 +786,14 @@ def _finish(
     timeout_s: int,
     reason: str | None = None,
 ) -> dict:
-    reasons = _merge_static_reasons(reasons)
-    if verdict == "PASS" and (not hmac_key or not reasons):
-        # A pass with no key, or an empty reason list, is not a pass.
-        if not hmac_key:
-            status, verdict, reasons = "BLOCKED", "FAIL", ["KEY_MISSING"]
-    code = reasons[0] if status == "BLOCKED" else reasons[0]
+    reasons = _merge_static_reasons(reasons) or ["NOT_DETONATED"]
+    if hmac_key is not None and len(bytes(hmac_key)) < MIN_KEY_BYTES:
+        hmac_key = None
+        if status == "STAGED":
+            status, verdict, reasons = "BLOCKED", "FAIL", ["KEY_TOO_SHORT"]
+    if verdict == "PASS" and not hmac_key:
+        status, verdict, reasons = "BLOCKED", "FAIL", ["KEY_MISSING"]
+    code = reasons[0]
     if status == "STAGED" and code not in {"PASS", "INERT_OK", "RECEIPT_OK"}:
         status, verdict = "BLOCKED", "FAIL"
     static_out = [_public_finding(item) for item in static][:40]
@@ -706,11 +832,12 @@ def _finish(
     }
     signed = None
     digest = None
-    if hmac_key and status in {"STAGED", "BLOCKED"}:
-        # Blocked receipts are signed too, so a person can see they were not edited.
-        # verify_install rejects them because the verdict is not PASS.
+    # The audit runner shares a machine with the payload. Do not sign its receipts:
+    # a forged PASS must not become a verifiable approval.
+    sign_this = hmac_key if sandbox_meta.get("isolation") != "subprocess-audit" else None
+    if sign_this and status in {"STAGED", "BLOCKED"}:
         try:
-            signed = sign_receipt(body, hmac_key)
+            signed = sign_receipt(body, sign_this)
             digest = receipt_sha256(signed)
         except ReceiptError:
             signed = None

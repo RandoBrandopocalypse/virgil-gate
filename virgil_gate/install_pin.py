@@ -26,9 +26,14 @@ from .install_limits import (
 )
 from .install_static import sniff_kind
 
-_INERT_EXTENSIONS = {".md", ".txt", ".rst", ".json", ".yml", ".yaml", ".toml", ".csv"}
+# JSON, YAML, and TOML are not inert. Agent and package-manager config is code.
+_INERT_EXTENSIONS = {".md", ".txt", ".rst", ".csv"}
 _INERT_NAMES = {"LICENSE", "COPYING", "README", "NOTICE", "SKILL.md"}
-_DETONATIONS = ("python", "inert", "shell", "archive", "binary", "unsupported", "mixed", "unknown")
+_INSTALLER_NAMES = {"setup.py", "conftest.py", "sitecustomize.py", "usercustomize.py"}
+_CONFIG_DIR_NAMES = {".claude", ".cursor", ".vscode", ".devcontainer"}
+_DETONATIONS = (
+    "python", "multiple-python", "inert", "shell", "archive", "binary", "unsupported", "mixed", "unknown",
+)
 
 
 class PinError(Exception):
@@ -123,8 +128,12 @@ def _pin_file(src: Path, stage: Path, tmp: tempfile.TemporaryDirectory) -> Pinne
 
 def _pin_tree(src: Path, stage: Path, tmp: tempfile.TemporaryDirectory) -> PinnedArtifact:
     records: list[tuple[str, bytes, str]] = []
+    directories: list[dict] = []
     total = 0
-    for rel, data in _walk_tree(src):
+    for rel, data, mode in _walk_tree(src):
+        if data is None:
+            directories.append({"path": rel, "kind": "dir", "sha256": None, "size": 0, "mode": mode})
+            continue
         total += len(data)
         if total > MAX_TREE_BYTES:
             raise PinError("TOO_LARGE", "folder is larger than the install gate allows")
@@ -135,10 +144,13 @@ def _pin_tree(src: Path, stage: Path, tmp: tempfile.TemporaryDirectory) -> Pinne
         os.chmod(dest.parent, 0o700)
         _write_exclusive(dest, data)
         records.append((rel, data, sniff_kind(data, rel)))
-    if not records:
+        directories.append(
+            {"path": rel, "kind": "file", "sha256": sha256_bytes(data), "size": len(data), "mode": mode}
+        )
+    if not records and not directories:
         raise PinError("UNKNOWN_CONTENT", "folder is empty")
     records.sort(key=lambda item: item[0])
-    manifest = [{"path": rel, "sha256": sha256_bytes(data), "size": len(data)} for rel, data, _kind in records]
+    manifest = sorted(directories, key=lambda item: item["path"])
     detonation, entry = _detonation_for(records)
     return PinnedArtifact(
         kind="skill-folder",
@@ -149,7 +161,7 @@ def _pin_tree(src: Path, stage: Path, tmp: tempfile.TemporaryDirectory) -> Pinne
         staged_dir=str(stage),
         entry_rel=entry,
         manifest=manifest,
-        file_hashes={item["path"]: item["sha256"] for item in manifest},
+        file_hashes={item["path"]: item["sha256"] for item in manifest if item.get("kind") == "file"},
         _tmp=tmp,
     )
 
@@ -167,6 +179,9 @@ def _walk_tree(src: Path):
                 raise PinError("SYMLINK_REFUSED", "refusing a symlink inside the folder")
             kept.append(dirname)
         dirnames[:] = kept
+        rel_dir = Path(dirpath).relative_to(src).as_posix()
+        if rel_dir not in {".", ""}:
+            yield rel_dir + "/", None, stat.S_IMODE(Path(dirpath).lstat().st_mode)
         for filename in filenames:
             _reject_name(filename)
             child = Path(dirpath) / filename
@@ -179,7 +194,7 @@ def _walk_tree(src: Path):
             count += 1
             if count > MAX_FILES:
                 raise PinError("TOO_MANY_FILES", "folder has too many files")
-            yield rel, data
+            yield rel, data, stat.S_IMODE(child.lstat().st_mode)
 
 
 def _read_regular(path: Path) -> bytes:
@@ -205,11 +220,19 @@ def _read_regular(path: Path) -> bytes:
             raise PinError("HARDLINK_REFUSED", "refusing a hard link; the same bytes could also live elsewhere")
         if st.st_size > MAX_FILE_BYTES:
             raise PinError("TOO_LARGE", "file is larger than the install gate allows")
-        data = os.read(fd, MAX_FILE_BYTES + 1)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise PinError("TOO_LARGE", "file is larger than the install gate allows")
+            chunks.append(chunk)
+        data = b"".join(chunks)
     finally:
         os.close(fd)
-    if len(data) > MAX_FILE_BYTES:
-        raise PinError("TOO_LARGE", "file is larger than the install gate allows")
     return data
 
 
@@ -271,6 +294,8 @@ def _public_kind(detonation: str, *, folder: bool) -> str:
 
 
 def _detonation_for(records: list[tuple[str, bytes, str]]) -> tuple[str, str | None]:
+    if not records:
+        return "unknown", None
     kinds = [kind for _rel, _data, kind in records]
     if any(kind == "unsupported-archive" for kind in kinds):
         return "unsupported", None
@@ -292,12 +317,10 @@ def _detonation_for(records: list[tuple[str, bytes, str]]) -> tuple[str, str | N
         return "shell", shells[0]
     if exec_labels == {"python"}:
         py = [rel for rel, label in labeled if label == "python"]
-        mains = [rel for rel in py if rel == "main.py" or rel.endswith("/main.py")]
-        if len(mains) == 1:
-            return "python", mains[0]
-        if len(py) == 1:
-            return "python", py[0]
-        return "python", None
+        # One entrypoint must not stand in for the other Python files.
+        if len(py) != 1:
+            return "multiple-python", None
+        return "python", py[0]
     if labels and all(label == "inert" for label in labels):
         return "inert", None
     return "unknown", None
@@ -311,6 +334,29 @@ def _label_text(rel: str, sniff: str) -> str:
     if base in _INERT_NAMES or ext in _INERT_EXTENSIONS:
         return "inert"
     return "unknown"
+
+
+def config_blocks(paths: list[str]) -> list[tuple[str, str]]:
+    """Paths that are agent, IDE, or package-manager config, or installer entrypoints."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for rel in paths:
+        norm = rel.replace("\\", "/").lower()
+        parts = [part for part in norm.split("/") if part]
+        base = parts[-1] if parts else ""
+        code = None
+        if base.endswith(".pth") or base in _INSTALLER_NAMES:
+            code = "INSTALLER_FILE"
+        elif base in {".mcp.json", ".yarnrc.yml"} or any(part in _CONFIG_DIR_NAMES for part in parts):
+            code = "AGENT_CONFIG"
+        elif norm.startswith(".github/workflows/") or "/.github/workflows/" in f"/{norm}":
+            code = "AGENT_CONFIG"
+        elif base in {"package.json", "pyproject.toml"}:
+            code = "PACKAGE_CONFIG"
+        if code and code not in seen:
+            seen.add(code)
+            found.append((code, rel))
+    return found
 
 
 def staged_bytes(pinned: PinnedArtifact, rel: str) -> bytes:

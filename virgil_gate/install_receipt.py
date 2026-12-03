@@ -13,7 +13,7 @@ import hmac
 from typing import Any
 
 from .canonical import canonical_bytes
-from .install_limits import SIG_ALG
+from .install_limits import MIN_KEY_BYTES, RECEIPT_MAC_PREFIX, SIG_ALG
 
 _SIGNATURE_KEYS = {"alg", "key_id", "value"}
 
@@ -24,16 +24,23 @@ class ReceiptError(Exception):
         self.code = code
 
 
+def _mac(key: bytes, payload: dict) -> str:
+    if len(key) < MIN_KEY_BYTES:
+        raise ReceiptError("KEY_TOO_SHORT", "HMAC key is shorter than 16 bytes")
+    # Domain separation: this MAC is not a contract signature and not a raw file hash.
+    message = RECEIPT_MAC_PREFIX + canonical_bytes(payload)
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
 def sign_receipt(body: dict, key: bytes, *, key_id: str = "env") -> dict:
-    if not isinstance(key, (bytes, bytearray)) or not key:
+    if not isinstance(key, (bytes, bytearray)) or not bytes(key):
         raise ReceiptError("KEY_MISSING", "refusing to sign an install receipt without an HMAC key")
     payload = copy.deepcopy(body)
     payload.pop("signature", None)
     # These two bits are part of the signed bytes, and they are not optional.
     payload["executed"] = False
     payload["installed"] = False
-    mac = hmac.new(bytes(key), canonical_bytes(payload), hashlib.sha256).hexdigest()
-    payload["signature"] = {"alg": SIG_ALG, "key_id": key_id, "value": mac}
+    payload["signature"] = {"alg": SIG_ALG, "key_id": key_id, "value": _mac(bytes(key), payload)}
     return payload
 
 
@@ -60,7 +67,12 @@ def verify_receipt_signature(receipt: dict, key: bytes) -> dict:
     body.pop("signature", None)
     if body.get("executed") is not False or body.get("installed") is not False:
         raise ReceiptError("SIGNATURE_INVALID", "a receipt cannot claim the artifact was executed or installed")
-    expected = hmac.new(bytes(key), canonical_bytes(body), hashlib.sha256).hexdigest()
+    try:
+        expected = _mac(bytes(key), body)
+    except ReceiptError:
+        raise
+    except Exception as exc:
+        raise ReceiptError("SIGNATURE_INVALID", "receipt signature could not be checked") from exc
     if not hmac.compare_digest(expected, value.lower()):
         raise ReceiptError("SIGNATURE_INVALID", "receipt signature does not match")
     return body

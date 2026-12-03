@@ -31,7 +31,9 @@ from .install_static import scan_bytes
 
 WORKER_PATH = Path(__file__).with_name("audit_worker.py")
 DEFAULT_DOCKER_IMAGE = "python:3.12-alpine"
-_REFUSE_CODES = {"NEEDS_CONTAINER", "NOT_DETONATED", "UNSUPPORTED_BINARY", "PATH_TRAVERSAL"}
+_REFUSE_CODES = {
+    "NEEDS_CONTAINER", "NOT_DETONATED", "UNSUPPORTED_BINARY", "PATH_TRAVERSAL", "IMAGE_NOT_PINNED",
+}
 _OBS_KEYS = {
     "observation",
     "artifact_sha256",
@@ -469,6 +471,35 @@ class AuditRunner:
         return raw
 
 
+def _which_docker() -> str | None:
+    """Find docker on PATH, including /usr/local/bin when the inherited PATH omits it."""
+    path = os.environ.get("PATH", os.defpath or "")
+    extra = "/usr/local/bin" + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+    return shutil.which("docker", path=path + os.pathsep + extra)
+
+
+def _docker_env() -> dict[str, str]:
+    """Env for the docker client only. The payload does not get this, and secrets stay out."""
+    env = child_env()
+    env["PATH"] = os.environ.get("PATH", "") + os.pathsep + "/usr/local/bin:/usr/bin:/bin"
+    for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"):
+        value = os.environ.get(key)
+        if value and "\x00" not in value and "KEY" not in key:
+            env[key] = value
+    return env
+
+
+def image_digest(image: str) -> str | None:
+    if "@" not in image:
+        return None
+    digest = image.split("@", 1)[1]
+    if len(digest) == len("sha256:") + 64 and digest.startswith("sha256:") and all(
+        ch in "0123456789abcdef" for ch in digest[7:]
+    ):
+        return digest
+    return None
+
+
 def _uid_gid() -> tuple[int, int]:
     geteuid = getattr(os, "geteuid", None)
     getegid = getattr(os, "getegid", None)
@@ -531,8 +562,18 @@ def build_docker_argv(
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
+        # Docker's default seccomp profile stays in force. Do not pass seccomp=unconfined.
+        # A short custom profile would replace that default and allow syscalls it blocks.
+        # Network is also cut off by --network=none. Prefer a rootless daemon with user namespaces.
+        "--pull=never",
+        "--ipc=none",
         "--pids-limit=64",
         "--memory=256m",
+        "--memory-swap=256m",
+        "--ulimit",
+        "nofile=64:64",
+        "--ulimit",
+        "fsize=8388608",
         "--cpus=0.5",
         f"--user={uid}:{gid}",
         "--tmpfs",
@@ -591,27 +632,26 @@ class DockerRunner:
         self.calls += 1
         if os.name == "nt":
             raise SandboxError("SANDBOX_UNAVAILABLE", "the container runner in this build supports Linux and macOS hosts")
-        if pinned.detonation == "archive" or pinned.detonation not in {"python", "shell"}:
+        # Shell is not traced. Exit code alone cannot prove it stayed off the network.
+        if pinned.detonation == "shell":
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
             )
-        if pinned.detonation == "shell" and not pinned.entry_rel:
+        if pinned.detonation != "python" or not pinned.entry_rel:
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
             )
-        if pinned.detonation == "python" and not pinned.entry_rel:
+        if image_digest(self.image) is None:
             return blank_observation(
-                pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
+                pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="IMAGE_NOT_PINNED"
             )
         uid, gid = _uid_gid()
         if uid == 0:
             raise SandboxError("REFUSING_ROOT", "refusing to start a container while this program is running as root")
-        if shutil.which("docker") is None:
+        if _which_docker() is None:
             raise SandboxError(
                 "SANDBOX_UNAVAILABLE",
-                "Docker is not installed, so this file was not run and the install is blocked. "
-                "A person can re-run with --runner audit --allow-weak-sandbox to use the weaker Python checker. "
-                "That checker still does not install anything.",
+                "Docker is not installed, so this file was not run and the install is blocked.",
             )
         name = "virgil-gate-" + secrets.token_hex(4)
         nonce = secrets.token_hex(16)
@@ -632,7 +672,7 @@ class DockerRunner:
         timed_out = False
         try:
             code, out, err, timed_out, overflow = run_capped(
-                argv, timeout=float(timeout_s) + 5.0, env=child_env(), cwd=None
+                argv, timeout=float(timeout_s) + 5.0, env=_docker_env(), cwd=None
             )
         except FileNotFoundError as exc:
             raise SandboxError("SANDBOX_UNAVAILABLE", "Docker is not installed, so nothing was run") from exc

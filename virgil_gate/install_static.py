@@ -134,6 +134,10 @@ _RULES: tuple[tuple[str, str, frozenset[str], re.Pattern[str]], ...] = (
 )
 
 _EXEC_WORD = re.compile(r"\b(?:exec|eval)\s*\(", re.IGNORECASE)
+_NET_IMPORT = re.compile(
+    r"\b(?:import\s+(?:socket|urllib|requests|http)|from\s+(?:socket|urllib|requests|http)\b|urlopen\s*\()",
+    re.IGNORECASE,
+)
 _DECODE_WORD = re.compile(
     r"\b(?:b64decode|b16decode|b32decode|codecs\.decode|bytes\.fromhex|base64\.decode)\b",
     re.IGNORECASE,
@@ -189,6 +193,9 @@ def scan_text(text: str, *, filename: str, context: str) -> list[dict]:
     if context in {"python", "text", "shell", "command"} and _EXEC_WORD.search(norm) and _DECODE_WORD.search(norm):
         if "EXEC_DECODE" not in seen:
             found.append(_finding("EXEC_DECODE", "block", filename, 1, f"EXEC_DECODE in {filename}"))
+    if context in {"python", "text"} and _EXEC_WORD.search(norm) and _NET_IMPORT.search(norm):
+        if "EXEC_NETWORK" not in seen:
+            found.append(_finding("EXEC_NETWORK", "block", filename, 1, f"EXEC_NETWORK in {filename}"))
     return found
 
 
@@ -350,6 +357,11 @@ def primary_block(findings: list[dict]) -> dict | None:
         return None
     order = [
         "PATH_TRAVERSAL",
+        "AGENT_CONFIG",
+        "PACKAGE_CONFIG",
+        "INSTALLER_FILE",
+        "EXEC_NETWORK",
+        "MULTIPLE_PYTHON",
         "SYMLINK_REFUSED",
         "HARDLINK_REFUSED",
         "PIPE_TO_SHELL",
