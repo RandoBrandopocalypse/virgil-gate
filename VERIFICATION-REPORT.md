@@ -32,7 +32,7 @@ Command: `python3 -W error::ResourceWarning -m unittest discover -s tests -t .`
 
 | Result | Count |
 |---|---|
-| Passed | 127 |
+| Passed | 128 |
 | Skipped | 3 (2 sibling `source-check` checkout; 1 live Docker test unless `VIRGIL_GATE_LIVE_DOCKER=1`) |
 | Failed | 0 |
 

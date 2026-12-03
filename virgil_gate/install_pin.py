@@ -103,7 +103,10 @@ def is_sha256_hex(value: object) -> bool:
 
 
 def manifest_sha256(manifest: list[dict]) -> str:
-    body = {"manifest": MANIFEST_VERSION, "files": manifest}
+    # Permission bits stay on the manifest for emit. They are not part of the
+    # fingerprint, so a different umask does not look like a different folder.
+    hashed = [{key: value for key, value in item.items() if key != "mode"} for item in manifest]
+    body = {"manifest": MANIFEST_VERSION, "files": hashed}
     return sha256_bytes(canonical_bytes(body))
 
 
@@ -282,6 +285,8 @@ def _walk_from_fd(dir_fd: int):
                 raise PinError("FILE_UNREADABLE", f"cannot read {dirname}: {exc.strerror}") from None
             os.close(sub)
         rel_dir = dirpath.replace("\\", "/").strip("/")
+        while rel_dir.startswith("./"):
+            rel_dir = rel_dir[2:]
         if rel_dir == ".":
             rel_dir = ""
         if rel_dir:

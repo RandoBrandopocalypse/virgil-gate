@@ -145,6 +145,27 @@ class Pinning(unittest.TestCase):
             finally:
                 pinned.cleanup()
 
+    def test_nested_folder_paths_omit_dot_slash_and_ignore_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "skill"
+            _write(root, "sub/a.txt", "hello\n")
+            first = pin_path(root)
+            try:
+                self.assertIn("sub/a.txt", first.file_hashes)
+                self.assertFalse(any(path.startswith("./") for path in first.file_hashes))
+                os.chmod(root / "sub" / "a.txt", 0o707)
+                second = pin_path(root)
+                try:
+                    self.assertEqual(first.sha256, second.sha256)
+                    self.assertNotEqual(
+                        next(item["mode"] for item in first.manifest if item["path"] == "sub/a.txt"),
+                        next(item["mode"] for item in second.manifest if item["path"] == "sub/a.txt"),
+                    )
+                finally:
+                    second.cleanup()
+            finally:
+                first.cleanup()
+
     def test_skill_folder_fingerprint_is_stable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "skill"

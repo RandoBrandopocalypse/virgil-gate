@@ -10,6 +10,7 @@ import re
 import stat
 import unicodedata
 import zipfile
+import zlib
 from pathlib import Path
 
 from .canonical import InputError, loads_strict
@@ -367,7 +368,7 @@ def scan_zip(path: str | Path) -> list[dict]:
             try:
                 with zf.open(info, "r") as handle:
                     data = handle.read(MAX_MEMBER_BYTES + 1)
-            except zipfile.BadZipFile:
+            except (zipfile.BadZipFile, RuntimeError, zlib.error):
                 found.append(_finding("ARCHIVE_UNREADABLE", "block", info.filename, None, "zip member could not be read"))
                 break
             if len(data) > MAX_MEMBER_BYTES:

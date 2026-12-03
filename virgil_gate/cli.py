@@ -122,7 +122,10 @@ def _atomic_write(path: str, text: str) -> None:
             if written <= 0:
                 raise InputError("FILE_UNREADABLE", "could not finish writing the receipt")
             view = view[written:]
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            os.chmod(tmp_name, 0o600)
     finally:
         os.close(fd)
     try:

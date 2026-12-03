@@ -841,7 +841,7 @@ class DockerRunner:
                 timeout=10,
                 shell=False,
                 capture_output=True,
-                env=child_env(),
+                env=_docker_env(),
                 check=False,
             )
             obs = blank_observation(

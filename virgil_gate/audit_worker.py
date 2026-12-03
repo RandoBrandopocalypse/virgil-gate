@@ -549,6 +549,32 @@ def _run_python(state: _State, script: str, timeout: int) -> None:
         sys.stderr = old_err
 
 
+def _kill_payload(proc: subprocess.Popen) -> None:
+    """Stop the sample and anything it forked. A direct kill leaves those children running."""
+    if os.name == "posix" and signal is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+    else:
+        root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        taskkill = os.path.join(root, "System32", "taskkill.exe")
+        subprocess.run(
+            [taskkill, "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            check=False,
+            timeout=5,
+        )
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def _run_shell(state: _State, script: str, work: str, timeout: int) -> None:
     shell = "/bin/sh" if os.path.isfile("/bin/sh") else "sh"
     env = {
@@ -743,30 +769,36 @@ def main(argv: list[str] | None = None) -> int:
                 for key, value in os.environ.items()
                 if "KEY" not in key and "SECRET" not in key and "TOKEN" not in key
             }
+            popen_kwargs: dict = {}
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-I", os.path.abspath(__file__),
+                    "--role", "payload",
+                    "--work", work,
+                    "--exec", "python",
+                    "--entry", args.entry,
+                    "--timeout", str(int(args.timeout)),
+                ],
+                cwd=work,
+                env=payload_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                shell=False,
+                **popen_kwargs,
+            )
             try:
-                proc = subprocess.run(
-                    [
-                        sys.executable, "-I", os.path.abspath(__file__),
-                        "--role", "payload",
-                        "--work", work,
-                        "--exec", "python",
-                        "--entry", args.entry,
-                        "--timeout", str(int(args.timeout)),
-                    ],
-                    cwd=work,
-                    env=payload_env,
-                    capture_output=True,
-                    timeout=max(1, int(args.timeout)) + 2,
-                    shell=False,
-                    check=False,
-                )
+                stdout, _stderr = proc.communicate(timeout=max(1, int(args.timeout)) + 2)
             except subprocess.TimeoutExpired:
+                _kill_payload(proc)
                 state.timed_out = True
                 state.exit_code = 124
                 state.detonated = True
             else:
                 state.exit_code = int(proc.returncode) if proc.returncode is not None else 1
-                _merge_payload_report(state, proc.stdout.decode("utf-8", "replace"))
+                _merge_payload_report(state, stdout.decode("utf-8", "replace"))
                 if proc.returncode not in (0, None) and not state.timed_out:
                     state.exit_code = int(proc.returncode)
         else:
