@@ -77,4 +77,4 @@ The scan passed. History rewrite was not done.
 
 ## Not done
 
-Docker is not installed in the environment that ran the unit tests. CI job `live-docker` on `ubuntu-latest` pulled the two pinned images and ran `tests/test_install_live.py`. On commit `b477888` that job passed: the harmless sample was `STAGED` with `host_attested: true`, and the sample that opened a URL was `NETWORK_ATTEMPT`. The same run's Linux, macOS, and Windows unit jobs passed. Nothing was merged, tagged, or released. History was not rewritten.
+Docker is not installed in the environment that ran the unit tests. CI job `live-docker` builds `docker/sinkhole.Dockerfile` and runs `tests/test_install_live.py`. On commit `16921c3` the pull-request run `47079533222` was green, including that job and both Windows jobs: a harmless sample was attested, and IPv4 HTTP, IPv6 TCP, IPv6 UDP, and an ICMP ping socket failed closed. Nothing was merged, tagged, or released. History was not rewritten.
