@@ -263,14 +263,17 @@ def _take_key_fd() -> bytes | None:
     return data or None
 
 
-def _read_key_file(path: str) -> bytes | None:
+def _read_key_file(path: str) -> bytes:
     try:
-        return Path(path).read_bytes() or None
+        data = Path(path).read_bytes()
     except OSError as exc:
         raise InputError("FILE_UNREADABLE", f"cannot read key file: {exc.strerror}") from None
+    if not data:
+        raise InputError("BAD_ARGUMENTS", "--key-file is empty")
+    return data
 
 
-def _read_inherited_fd(fd: int) -> bytes | None:
+def _read_inherited_fd(fd: int) -> bytes:
     if not isinstance(fd, int) or isinstance(fd, bool) or fd < 3:
         raise InputError("BAD_ARGUMENTS", "--key-fd must be 3 or higher")
     chunks: list[bytes] = []
@@ -287,11 +290,18 @@ def _read_inherited_fd(fd: int) -> bytes | None:
             os.close(fd)
         except OSError:
             pass
-    return b"".join(chunks) or None
+    data = b"".join(chunks)
+    if not data:
+        raise InputError("BAD_ARGUMENTS", "--key-fd is empty")
+    return data
 
 
 def _explicit_key_from_argv(argv: list[str]) -> bytes | None:
-    """Key bytes from --key-file or --key-fd. None means those flags are absent."""
+    """Key bytes from --key-file or --key-fd. None means those flags are absent.
+
+    A present flag is the only key source. An empty file or fd is an error
+    and does not fall back to the environment.
+    """
     key_file: str | None = None
     key_fd: str | None = None
     saw = False

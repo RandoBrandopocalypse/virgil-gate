@@ -208,16 +208,39 @@ def scan_command(command: str) -> list[dict]:
     return scan_text(command, filename="<command>", context="command")
 
 
+def _leading_columns(line: str) -> int:
+    """Width of a leading run of spaces and tabs. A tab advances to the next multiple of 4."""
+    column = 0
+    for char in line:
+        if char == " ":
+            column += 1
+        elif char == "\t":
+            column += 4 - (column % 4)
+        else:
+            break
+    return column
+
+
 def _indented_blocks(text: str) -> list[str]:
-    """Markdown indented code: a run of lines that start with four spaces or a tab."""
+    """CommonMark indented code.
+
+    A line is code when its first character sits at column 4 or later. One to
+    three spaces followed by a tab reaches that column. Zero-width characters
+    are removed first so they cannot hide the indent. Prose that is not indented
+    this way is not extracted.
+    """
+    text = normalize_text(text)
     blocks: list[str] = []
     current: list[str] = []
     for line in text.splitlines():
-        if line.startswith("    "):
-            current.append(line[4:])
-        elif line.startswith("\t"):
-            current.append(line[1:])
-        elif current:
+        if line.strip(" \t") == "":
+            if current:
+                current.append("")
+            continue
+        if _leading_columns(line) >= 4:
+            current.append(line.lstrip(" \t"))
+            continue
+        if current:
             blocks.append("\n".join(current))
             current = []
     if current:
@@ -229,8 +252,10 @@ def scan_note_commands(text: str, *, filename: str) -> list[dict]:
     """Apply shell command rules to fenced blocks, inline spans, and a whole SKILL.md.
 
     Prose around those spans stays on the text rules. A skill note is what an
-    agent will follow, so the command rules cover the whole file.
+    agent will follow, so the command rules cover the whole file. Indented code
+    uses CommonMark tab stops, after zero-width characters are stripped.
     """
+    text = normalize_text(text)
     chunks: list[str] = []
     chunks.extend(match.group(1) for match in _FENCE.finditer(text))
     chunks.extend(match.group(1) for match in _SPAN.finditer(text))
