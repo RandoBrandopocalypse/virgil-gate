@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -164,12 +165,73 @@ def _read_key(name: str) -> bytes | None:
         raise InputError("BAD_ARGUMENTS", "that --key-env name is not allowed")
     # os.environ.pop does not change /proc/<pid>/environ. The entry point re-execs
     # without the key and leaves the bytes in a pipe that is read only after children exit.
+    if _SIGNER is not None:
+        return _take_from_signer()
     if os.environ.get(_KEY_FD_ENV):
         return _take_key_fd()
     key_text = os.environ.pop(name, None)
     if name != DEFAULT_KEY_ENV:
         os.environ.pop(DEFAULT_KEY_ENV, None)
     return key_text.encode("utf-8") if key_text else None
+
+
+_SIGNER: subprocess.Popen | None = None
+_SIGNER_CODE = (
+    "import os,sys\n"
+    "fd=int(sys.argv[1])\n"
+    "buf=bytearray()\n"
+    "while True:\n"
+    " c=os.read(fd,4096)\n"
+    " if not c: break\n"
+    " buf+=c\n"
+    "os.close(fd)\n"
+    "try:\n"
+    " import ctypes\n"
+    " ctypes.CDLL(None).prctl(4,0,0,0,0)\n"
+    "except Exception:\n"
+    " pass\n"
+    "sys.stdin.buffer.read(1)\n"
+    "sys.stdout.buffer.write(buf)\n"
+    "sys.stdout.buffer.flush()\n"
+)
+
+
+def _arm_signer() -> None:
+    """Move the key into a process that has no sandbox children, and close it here."""
+    global _SIGNER
+    raw_fd = os.environ.get(_KEY_FD_ENV)
+    if not raw_fd or _SIGNER is not None:
+        return
+    fd = int(raw_fd)
+    os.set_inheritable(fd, True)
+    clean = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
+    }
+    _SIGNER = subprocess.Popen(
+        [sys.executable, "-I", "-c", _SIGNER_CODE, str(fd)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        pass_fds=(fd,),
+        env=clean,
+    )
+    os.close(fd)
+    os.environ.pop(_KEY_FD_ENV, None)
+
+
+def _take_from_signer() -> bytes | None:
+    proc = _SIGNER
+    if proc is None or proc.stdin is None or proc.stdout is None:
+        return None
+    proc.stdin.write(b"\n")
+    proc.stdin.close()
+    data = proc.stdout.read()
+    proc.wait(timeout=5)
+    return data or None
 
 
 def _take_key_fd() -> bytes | None:
@@ -219,12 +281,12 @@ def _reexec_without_key(argv: list[str]) -> None:
 
     The key stays in a pipe. Nothing reads that pipe until sandbox children are gone.
     """
+    if os.name == "nt":
+        # os.execvpe does not keep a pipe fd alive on Windows. The sample is not run here.
+        return
     if os.environ.get(_KEY_FD_ENV):
-        try:
-            os.set_inheritable(int(os.environ[_KEY_FD_ENV]), False)
-        except (ValueError, OSError):
-            pass
         _lock_process()
+        _arm_signer()
         return
     key_name = _key_env_from_argv(argv)
     raw = os.environ.get(key_name)
@@ -259,7 +321,13 @@ def _cmd_install(args) -> int:
         if args.out and args.artifact and Path(args.out).resolve() == Path(args.artifact).resolve():
             raise InputError("BAD_ARGUMENTS", "--out must not be the artifact itself")
         plugin_argv = shlex.split(args.plugin_cmd, posix=True) if args.plugin_cmd else None
-        pending = bool(os.environ.get(_KEY_FD_ENV))
+        if _SIGNER is not None:
+            pending = True
+            reader = _take_from_signer
+        else:
+            popped = _read_key(args.key_env)
+            pending = popped is not None
+            reader = lambda popped=popped: popped
         result = check_install(
             artifact=args.artifact,
             command=args.install_text,
@@ -274,7 +342,7 @@ def _cmd_install(args) -> int:
             as_of=as_of,
             hmac_key=None,
             key_pending=pending,
-            read_key=_take_key_fd if pending else None,
+            read_key=reader if pending else None,
             trust_external=args.trust_external_sandbox,
         )
         if args.out and result.get("receipt") is not None:
