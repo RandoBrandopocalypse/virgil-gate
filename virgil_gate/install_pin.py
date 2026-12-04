@@ -82,14 +82,16 @@ class PinnedArtifact:
 
     def cleanup(self) -> None:
         last: PermissionError | None = None
-        for _ in range(8):
+        # Windows can keep the stage directory locked after a timed-out child exits.
+        attempts = 40 if os.name == "nt" else 8
+        pause = 0.1 if os.name == "nt" else 0.05
+        for _ in range(attempts):
             try:
                 self._tmp.cleanup()
                 return
             except PermissionError as exc:
-                # Windows can keep a directory locked for a moment after the child exits.
                 last = exc
-                time.sleep(0.05)
+                time.sleep(pause)
         if last is not None:
             raise last
 
