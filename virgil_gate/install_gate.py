@@ -576,10 +576,17 @@ def check_install(
 
 
 def _sandbox_meta(active: object, *, runner: str, isolation: str, ran: bool, monitor: str) -> dict:
-    """Copy the runner's attestation. IPv6 must be ``on`` or the run is not attested."""
+    """Copy the runner's attestation. A container pass requires IPv6 ``on``.
+
+    A missing value on a container run is ``unobservable`` and is not attested.
+    """
     ipv6 = getattr(active, "ipv6_state", None)
     attested = bool(getattr(active, "host_attested", False))
-    if isinstance(ipv6, str) and ipv6 != "on":
+    if isolation == "container" and ipv6 != "on":
+        attested = False
+        if ipv6 not in {"disabled", "unobservable"}:
+            ipv6 = "unobservable"
+    elif isinstance(ipv6, str) and ipv6 != "on":
         attested = False
     meta = {
         "runner": runner,
@@ -731,9 +738,7 @@ def verify_install(
     isolation = sandbox.get("isolation")
     if require_container and isolation != "container":
         return _verify_result("BLOCKED", ["WEAK_SANDBOX"], as_of, artifact_sha=None)
-    if sandbox.get("host_attested") is not True:
-        return _verify_result("BLOCKED", ["NOT_ATTESTED"], as_of, artifact_sha=None)
-    if "ipv6" in sandbox and sandbox.get("ipv6") != "on":
+    if sandbox.get("host_attested") is not True or sandbox.get("ipv6") != "on":
         return _verify_result("BLOCKED", ["NOT_ATTESTED"], as_of, artifact_sha=None)
     if isolation not in {"container", "external", "inert-inspect"}:
         return _verify_result("BLOCKED", ["ISOLATION_UNKNOWN"], as_of, artifact_sha=None)

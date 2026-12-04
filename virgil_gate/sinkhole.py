@@ -73,9 +73,11 @@ def _setup_network() -> None:
     _IPV6_STATE = _ipv6_state()
     _allow_unprivileged_icmp()
     _run(["ip", "link", "add", "dummy0", "type", "dummy"])
-    # Before the link is up, so the kernel does not generate an address and
-    # send a router solicitation that the drop counter would call an attempt.
-    _run(["ip", "link", "set", "dummy0", "addrgenmode", "none"])
+    # addrgenmode is an IPv6 option. It is set only when IPv6 is on, and before
+    # the link comes up, so the kernel does not send a router solicitation.
+    # When IPv6 is off the command fails and would hide that state.
+    if _IPV6_STATE == "on":
+        _run(["ip", "link", "set", "dummy0", "addrgenmode", "none"])
     _run(["ip", "link", "set", "dummy0", "up"])
     _run(["ip", "addr", "add", "169.254.0.1/32", "dev", "dummy0"])
     _run(["ip", "route", "add", "default", "dev", "dummy0"])

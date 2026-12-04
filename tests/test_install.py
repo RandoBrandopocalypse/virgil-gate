@@ -533,6 +533,8 @@ class Receipts(unittest.TestCase):
     def _staged(self, *, attested: bool = False):
         runner = MemoryRunner(isolation="container" if attested else "external")
         runner.host_attested = attested
+        if attested:
+            runner.ipv6_state = "on"
         return _check(SAMPLES / "harmless_hello.py", runner=runner, trust_external=not attested)
 
     def test_tamper_expiry_ack_and_container_flag(self):
@@ -885,6 +887,12 @@ class SinkholeLog(unittest.TestCase):
         up = ["ip", "link", "set", "dummy0", "up"]
         self.assertIn(none, calls)
         self.assertLess(calls.index(none), calls.index(up))
+        for state in ("disabled", "unobservable"):
+            calls.clear()
+            with patch.object(sinkhole, "_run", fake_run), patch.object(sinkhole, "_ipv6_state", return_value=state):
+                sinkhole._setup_network()
+            self.assertNotIn(none, calls, state)
+            self.assertIn(up, calls, state)
 
     def test_disabled_or_unobservable_ipv6_is_not_attested(self):
         from virgil_gate.install_sandbox import DockerRunner
@@ -979,6 +987,28 @@ class Ipv6Receipt(unittest.TestCase):
             allow_clock_override=True,
         )
         self.assertEqual(rejected["code"], "NOT_ATTESTED")
+
+        class Omitted(MemoryRunner):
+            def __init__(self) -> None:
+                super().__init__(isolation="container")
+                self.host_attested = True
+
+        omitted = _check(SAMPLES / "harmless_hello.py", runner=Omitted())
+        self.assertEqual(omitted["code"], "MONITOR_UNTRUSTED")
+        self.assertEqual(omitted["receipt"]["sandbox"]["ipv6"], "unobservable")
+        self.assertIs(omitted["receipt"]["sandbox"]["host_attested"], False)
+        stripped = json.loads(json.dumps(passed["receipt"]))
+        del stripped["sandbox"]["ipv6"]
+        missing = verify_install(
+            artifact=str(SAMPLES / "harmless_hello.py"),
+            receipt=sign_receipt(stripped, KEY),
+            as_of=AS_OF,
+            hmac_key=KEY,
+            require_ack=False,
+            require_container=True,
+            allow_clock_override=True,
+        )
+        self.assertEqual(missing["code"], "NOT_ATTESTED")
 
 
 if __name__ == "__main__":
