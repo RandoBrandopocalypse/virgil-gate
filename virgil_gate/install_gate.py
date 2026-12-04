@@ -572,7 +572,12 @@ def check_install(
             _restore_env(hidden)
     finally:
         if pinned is not None:
-            pinned.cleanup()
+            try:
+                pinned.cleanup()
+            except OSError:
+                # A sample can remove write permission on its own work directory.
+                # That must not replace the decision with a traceback.
+                pass
 
 
 def _sandbox_meta(active: object, *, runner: str, isolation: str, ran: bool, monitor: str) -> dict:

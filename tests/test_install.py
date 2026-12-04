@@ -837,6 +837,31 @@ class PluginAndLeak(unittest.TestCase):
 
 
 class ModeBits(unittest.TestCase):
+    def test_cleanup_removes_a_directory_the_sample_made_unwritable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "lock.py", "print('hi')\n")
+            pinned = pin_path(path)
+            locked = Path(pinned.staged_dir) / "locked"
+            locked.mkdir()
+            (locked / "note.txt").write_text("x\n", encoding="utf-8")
+            os.chmod(locked, 0)
+            root = pinned._tmp.name
+            try:
+                pinned.cleanup()
+            finally:
+                if os.path.isdir(locked):
+                    os.chmod(locked, 0o700)
+            self.assertFalse(os.path.exists(root))
+
+    def test_cleanup_failure_does_not_drop_the_verdict(self):
+        def boom(path: str) -> None:
+            raise PermissionError(path)
+
+        with patch("virgil_gate.install_pin._remove_tree", boom):
+            result = _check(SAMPLES / "harmless_hello.py", runner=MemoryRunner(isolation="container"))
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["code"], "MONITOR_UNTRUSTED")
+
     def test_pinned_copy_is_a_regular_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), "hello.py", "print('hi')\n")

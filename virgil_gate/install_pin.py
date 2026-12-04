@@ -94,7 +94,7 @@ class PinnedArtifact:
                 last = None
                 break
             try:
-                shutil.rmtree(path)
+                _remove_tree(path)
             except OSError as exc:
                 last = exc
                 time.sleep(pause)
@@ -106,6 +106,33 @@ class PinnedArtifact:
             finalizer.detach()
         if last is not None:
             raise last
+
+
+def _make_writable(path: str) -> None:
+    """Give the owner write permission, including inside a directory the sample locked."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISLNK(info.st_mode):
+        try:
+            os.chmod(path, stat.S_IRWXU)
+        except OSError:
+            return
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for name in names:
+        _make_writable(os.path.join(path, name))
+
+
+def _remove_tree(path: str) -> None:
+    """Delete a tree after restoring write permission a sample may have removed."""
+    _make_writable(path)
+    shutil.rmtree(path)
 
 
 def sha256_bytes(data: bytes) -> str:

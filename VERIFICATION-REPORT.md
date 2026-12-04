@@ -32,7 +32,7 @@ Command: `python3 -W error::ResourceWarning -m unittest discover -s tests -t .`
 
 | Result | Count |
 |---|---|
-| Passed | 138 |
+| Passed | 140 |
 | Skipped | 5 (2 sibling `source-check` checkout; 3 live Docker tests unless `VIRGIL_GATE_LIVE_DOCKER=1`) |
 | Failed | 0 |
 
@@ -68,6 +68,7 @@ The checker process does not hold the HMAC key in its environment or in memory w
 - Git history of this branch still contains the account local-part that finding 8 removed from the tree. Rewriting that history is pending the owner's decision. This change does not force-push.
 - A folder is opened with `O_NOFOLLOW` and walked from that file descriptor, so swapping the directory for a symlink after the first check does not change which tree is hashed. Files inside are opened with `O_NOFOLLOW` as well.
 - When Docker runs, the staged copy is mounted at `/work` on the host (not a container tmpfs). The host scans files created there with the full checker. `/tmp` and `/out` are `noexec`. Shell is not executed, so a binary dropped into `/work` is not started by `/bin/sh`.
+- Deleting the stage directory restores write permission if the sample removed it. If the directory still cannot be deleted, that error does not replace the decision.
 
 ## Leak scan
 
