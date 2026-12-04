@@ -10,6 +10,7 @@ import tempfile
 import textwrap
 import unittest
 import zipfile
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -855,18 +856,129 @@ class SinkholeLog(unittest.TestCase):
         clean = json.dumps({"event": "counters", "nonce": nonce, "v4": 0, "v6": 0})
         dirty = json.dumps({"event": "counters", "nonce": nonce, "v4": 2, "v6": 0})
         flush = json.dumps({"event": "flush", "nonce": nonce})
-        ok_ready, ok_attempts, ok_error = parse_sinkhole_log("\n".join([ready, clean, flush]), nonce, final=True)
+        ok_ready, ok_attempts, ok_error, ok_ipv6 = parse_sinkhole_log("\n".join([ready, clean, flush]), nonce, final=True)
         self.assertTrue(ok_ready)
         self.assertFalse(ok_attempts)
         self.assertFalse(ok_error)
-        _ready, attempts, error = parse_sinkhole_log("\n".join([ready, dirty, flush]), nonce, final=True)
+        self.assertEqual(ok_ipv6, "unobservable")
+        _ready, attempts, error, _ipv6 = parse_sinkhole_log("\n".join([ready, dirty, flush]), nonce, final=True)
         self.assertTrue(attempts)
         self.assertFalse(error)
-        _ready, _attempts, missing = parse_sinkhole_log(ready, nonce, final=True)
+        _ready, _attempts, missing, _ipv6 = parse_sinkhole_log(ready, nonce, final=True)
         self.assertTrue(missing)
-        waiting, _attempts, not_yet = parse_sinkhole_log(ready, nonce, final=False)
+        waiting, _attempts, not_yet, _ipv6 = parse_sinkhole_log(ready, nonce, final=False)
         self.assertTrue(waiting)
         self.assertFalse(not_yet)
+
+    def test_dummy0_disables_address_generation_before_it_comes_up(self):
+        import virgil_gate.sinkhole as sinkhole
+
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str]) -> str:
+            calls.append(list(argv))
+            return ""
+
+        with patch.object(sinkhole, "_run", fake_run), patch.object(sinkhole, "_ipv6_state", return_value="on"):
+            sinkhole._setup_network()
+        none = ["ip", "link", "set", "dummy0", "addrgenmode", "none"]
+        up = ["ip", "link", "set", "dummy0", "up"]
+        self.assertIn(none, calls)
+        self.assertLess(calls.index(none), calls.index(up))
+
+    def test_disabled_or_unobservable_ipv6_is_not_attested(self):
+        from virgil_gate.install_sandbox import DockerRunner
+
+        nonce = "ab" * 16
+        for state in ("disabled", "unobservable"):
+            runner = DockerRunner()
+            obs = {
+                "exit_code": 0,
+                "timed_out": False,
+                "canary_ok": True,
+                "artifact_mutated": False,
+                "dropped_findings": [],
+                "files_outside_workdir": [],
+                "persistence": [],
+            }
+            with patch("virgil_gate.install_sandbox._docker_stop"), patch(
+                "virgil_gate.install_sandbox._read_sinkhole",
+                return_value=(True, [], False, state),
+            ):
+                runner._judge_sinkhole(obs, "sink", nonce, 0, False)
+            self.assertFalse(runner.host_attested, state)
+            self.assertEqual(runner.ipv6_state, state)
+        attested = DockerRunner()
+        obs = {
+            "exit_code": 0,
+            "timed_out": False,
+            "canary_ok": True,
+            "artifact_mutated": False,
+            "dropped_findings": [],
+            "files_outside_workdir": [],
+            "persistence": [],
+        }
+        with patch("virgil_gate.install_sandbox._docker_stop"), patch(
+            "virgil_gate.install_sandbox._read_sinkhole",
+            return_value=(True, [], False, "on"),
+        ):
+            attested._judge_sinkhole(obs, "sink", nonce, 0, False)
+        self.assertTrue(attested.host_attested)
+        self.assertEqual(attested.ipv6_state, "on")
+
+
+class Ipv6Receipt(unittest.TestCase):
+    def test_disabled_ipv6_is_signed_and_is_not_a_pass(self):
+        class Disabled(MemoryRunner):
+            def __init__(self) -> None:
+                super().__init__(isolation="container")
+                self.host_attested = True
+                self.ipv6_state = "disabled"
+
+        result = _check(SAMPLES / "harmless_hello.py", runner=Disabled())
+        self.assertNotEqual(result["status"], "STAGED")
+        self.assertEqual(result["code"], "MONITOR_UNTRUSTED")
+        self.assertEqual(result["sandbox"]["ipv6"], "disabled")
+        self.assertIs(result["sandbox"]["host_attested"], False)
+        receipt = result["receipt"]
+        self.assertEqual(receipt["sandbox"]["ipv6"], "disabled")
+        self.assertIs(receipt["sandbox"]["host_attested"], False)
+        self.assertEqual(receipt["verdict"], "FAIL")
+
+        class Hidden(MemoryRunner):
+            def __init__(self) -> None:
+                super().__init__(isolation="container")
+                self.host_attested = True
+                self.ipv6_state = "unobservable"
+
+        hidden = _check(SAMPLES / "harmless_hello.py", runner=Hidden())
+        self.assertEqual(hidden["code"], "MONITOR_UNTRUSTED")
+        self.assertEqual(hidden["receipt"]["sandbox"]["ipv6"], "unobservable")
+        self.assertIs(hidden["receipt"]["sandbox"]["host_attested"], False)
+
+        class Observed(MemoryRunner):
+            def __init__(self) -> None:
+                super().__init__(isolation="container")
+                self.host_attested = True
+                self.ipv6_state = "on"
+
+        passed = _check(SAMPLES / "harmless_hello.py", runner=Observed())
+        self.assertEqual(passed["status"], "STAGED")
+        self.assertEqual(passed["code"], "PASS")
+        self.assertEqual(passed["receipt"]["sandbox"]["ipv6"], "on")
+        claimed = json.loads(json.dumps(passed["receipt"]))
+        claimed["sandbox"]["ipv6"] = "disabled"
+        resigned = sign_receipt(claimed, KEY)
+        rejected = verify_install(
+            artifact=str(SAMPLES / "harmless_hello.py"),
+            receipt=resigned,
+            as_of=AS_OF,
+            hmac_key=KEY,
+            require_ack=False,
+            require_container=True,
+            allow_clock_override=True,
+        )
+        self.assertEqual(rejected["code"], "NOT_ATTESTED")
 
 
 if __name__ == "__main__":

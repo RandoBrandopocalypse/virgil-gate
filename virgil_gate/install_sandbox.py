@@ -629,17 +629,19 @@ def _counter(value: object) -> int | None:
     return value
 
 
-def parse_sinkhole_log(text: str, nonce: str, *, final: bool) -> tuple[bool, list[str], bool]:
+def parse_sinkhole_log(text: str, nonce: str, *, final: bool) -> tuple[bool, list[str], bool, str]:
     """Read the sinkhole's own JSON lines.
 
     ``final`` is after ``docker stop``. A finished log must include a counter
     line and a flush line. A missing line, or a drop counter above zero, is not
-    a clean run.
+    a clean run. The fourth value is the IPv6 state from the ready line:
+    ``on``, ``disabled``, or ``unobservable``.
     """
     ready = False
     error = False
     flushed = False
     saw_counters = False
+    ipv6 = "unobservable"
     attempts: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
@@ -656,6 +658,8 @@ def parse_sinkhole_log(text: str, nonce: str, *, final: bool) -> tuple[bool, lis
         nonce_ok = isinstance(item_nonce, str) and hmac.compare_digest(item_nonce, nonce)
         if event == "ready" and nonce_ok:
             ready = True
+            reported = item.get("ipv6")
+            ipv6 = reported if reported in {"on", "disabled", "unobservable"} else "unobservable"
         elif event == "attempt":
             proto = str(item.get("proto") or "")
             dst = str(item.get("dst") or "")
@@ -676,19 +680,19 @@ def parse_sinkhole_log(text: str, nonce: str, *, final: bool) -> tuple[bool, lis
             error = True
     if final and (not saw_counters or not flushed):
         error = True
-    return ready, attempts[:30], error
+    return ready, attempts[:30], error, ipv6
 
 
-def _read_sinkhole(name: str, nonce: str, *, final: bool) -> tuple[bool, list[str], bool]:
-    """Return (ready, attempts, error) from the sinkhole container's own logs."""
+def _read_sinkhole(name: str, nonce: str, *, final: bool) -> tuple[bool, list[str], bool, str]:
+    """Return (ready, attempts, error, ipv6) from the sinkhole container's own logs."""
     try:
         code, out, err, timed_out, _overflow = run_capped(
             ["docker", "logs", name], timeout=10.0, env=_docker_env(), cwd=None
         )
     except (OSError, SandboxError):
-        return False, [], True
+        return False, [], True, "unobservable"
     if timed_out or code not in (0, None):
-        return False, [], True
+        return False, [], True, "unobservable"
     text = out.decode("utf-8", "replace") + "\n" + err.decode("utf-8", "replace")
     return parse_sinkhole_log(text, nonce, final=final)
 
@@ -758,10 +762,12 @@ class DockerRunner:
         self.sinkhole_image = sinkhole_image
         self.calls = 0
         self.host_attested = False
+        self.ipv6_state: str | None = None
 
     def detonate(self, pinned: PinnedArtifact, *, timeout_s: float) -> dict:
         self.calls += 1
         self.host_attested = False
+        self.ipv6_state = None
         if pinned.detonation == "shell":
             return blank_observation(
                 pinned.sha256, monitor="virgil-gate-docker/refuse", detonated=False, refuse="NOT_DETONATED"
@@ -860,7 +866,7 @@ class DockerRunner:
             raise SandboxError("SANDBOX_UNAVAILABLE", f"Docker did not start the network log ({tail})")
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            ready, _attempts, error = _read_sinkhole(name, nonce, final=False)
+            ready, _attempts, error, _ipv6 = _read_sinkhole(name, nonce, final=False)
             if ready and not error:
                 return
             time.sleep(0.1)
@@ -868,7 +874,8 @@ class DockerRunner:
 
     def _judge_sinkhole(self, obs: dict, name: str, nonce: str, code: int, timed_out: bool) -> None:
         _docker_stop(name)
-        ready, attempts, error = _read_sinkhole(name, nonce, final=True)
+        ready, attempts, error, ipv6 = _read_sinkhole(name, nonce, final=True)
+        self.ipv6_state = ipv6 if ipv6 in {"on", "disabled", "unobservable"} else "unobservable"
         if attempts:
             current = [item for item in obs.get("network_attempts") or [] if isinstance(item, str)]
             obs["network_attempts"] = list(dict.fromkeys([*current, *attempts]))[:30]
@@ -887,7 +894,15 @@ class DockerRunner:
         ) or bool(obs.get("files_outside_workdir")) or bool(obs.get("persistence"))
         clean_exit = code in (0, None) and not timed_out and obs.get("exit_code") == 0 and not obs.get("timed_out")
         unchanged = not obs.get("artifact_mutated") and obs.get("canary_ok") is True
-        self.host_attested = bool(ready and not attempts and not error and clean_exit and not blocked and unchanged)
+        self.host_attested = bool(
+            ready
+            and not attempts
+            and not error
+            and self.ipv6_state == "on"
+            and clean_exit
+            and not blocked
+            and unchanged
+        )
 
     def _finish(self, pinned, code, out, err, timed_out, overflow, nonce, name) -> dict:
         if timed_out:

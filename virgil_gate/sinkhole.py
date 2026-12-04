@@ -6,8 +6,8 @@ to local listeners, and drops every other non-loopback packet so it can be
 counted. Each accepted connection is one JSON line on stdout. On SIGTERM it
 prints the drop counters and a final flush line.
 
-IPv6 is required unless the kernel has turned it off
-(``/proc/sys/net/ipv6/conf/all/disable_ipv6`` is 1). A setup failure is an
+The ready line says whether IPv6 is ``on``, ``disabled``, or ``unobservable``.
+The host does not attest a run unless it is ``on``. A setup failure is an
 ``error`` line and no ``ready`` line.
 
 This does not decide a verdict. The host stops the container and reads
@@ -28,7 +28,7 @@ _UDP_PORT = 2500
 _DNS_PORT = 53
 _LOCK = threading.Lock()
 _STOP = threading.Event()
-_IPV6_DISABLED = False
+_IPV6_STATE = "unobservable"
 
 
 def _emit(payload: dict) -> None:
@@ -46,12 +46,17 @@ def _run(argv: list[str]) -> str:
     return (proc.stdout or b"").decode("utf-8", "replace")
 
 
-def _ipv6_disabled() -> bool:
+def _ipv6_state() -> str:
+    """``on`` only when the kernel says IPv6 is enabled. Anything else is not observable."""
     try:
         value = open("/proc/sys/net/ipv6/conf/all/disable_ipv6", encoding="utf-8").read().strip()
     except OSError:
-        return True
-    return value == "1"
+        return "unobservable"
+    if value == "0":
+        return "on"
+    if value == "1":
+        return "disabled"
+    return "unobservable"
 
 
 def _allow_unprivileged_icmp() -> None:
@@ -64,16 +69,19 @@ def _allow_unprivileged_icmp() -> None:
 
 
 def _setup_network() -> None:
-    global _IPV6_DISABLED
-    _IPV6_DISABLED = _ipv6_disabled()
+    global _IPV6_STATE
+    _IPV6_STATE = _ipv6_state()
     _allow_unprivileged_icmp()
     _run(["ip", "link", "add", "dummy0", "type", "dummy"])
+    # Before the link is up, so the kernel does not generate an address and
+    # send a router solicitation that the drop counter would call an attempt.
+    _run(["ip", "link", "set", "dummy0", "addrgenmode", "none"])
     _run(["ip", "link", "set", "dummy0", "up"])
     _run(["ip", "addr", "add", "169.254.0.1/32", "dev", "dummy0"])
     _run(["ip", "route", "add", "default", "dev", "dummy0"])
     _redirect("iptables", "127.0.0.0/8")
     _run(["iptables", "-A", "OUTPUT", "!", "-o", "lo", "-j", "DROP"])
-    if not _IPV6_DISABLED:
+    if _IPV6_STATE == "on":
         _run(["ip", "-6", "addr", "add", "fd00::1/128", "dev", "dummy0"])
         _run(["ip", "-6", "route", "add", "default", "dev", "dummy0"])
         _redirect("ip6tables", "::1/128")
@@ -129,9 +137,9 @@ def _original_dst(conn: socket.socket) -> tuple[str, int]:
 
 
 def _listen(kind: socket.SocketKind) -> socket.socket:
-    family = socket.AF_INET6 if not _IPV6_DISABLED else socket.AF_INET
+    family = socket.AF_INET6 if _IPV6_STATE == "on" else socket.AF_INET
     sock = socket.socket(family, kind)
-    if not _IPV6_DISABLED:
+    if _IPV6_STATE == "on":
         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     return sock
@@ -184,7 +192,7 @@ def _finish(nonce: str) -> None:
             "event": "counters",
             "nonce": nonce,
             "v4": _drop_packets("iptables"),
-            "v6": 0 if _IPV6_DISABLED else _drop_packets("ip6tables"),
+            "v6": 0 if _IPV6_STATE != "on" else _drop_packets("ip6tables"),
         }
         _emit(payload)
     except Exception:
@@ -201,9 +209,9 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _on_stop)
     try:
         # Know whether IPv6 exists before the listeners bind.
-        global _IPV6_DISABLED
-        _IPV6_DISABLED = _ipv6_disabled()
-        host = "::" if not _IPV6_DISABLED else "0.0.0.0"
+        global _IPV6_STATE
+        _IPV6_STATE = _ipv6_state()
+        host = "::" if _IPV6_STATE == "on" else "0.0.0.0"
         tcp = _listen(socket.SOCK_STREAM)
         udp = _listen(socket.SOCK_DGRAM)
         dns = _listen(socket.SOCK_DGRAM)
@@ -221,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         _emit({"event": "error", "detail": type(exc).__name__})
         return 1
-    _emit({"event": "ready", "nonce": nonce})
+    _emit({"event": "ready", "nonce": nonce, "ipv6": _IPV6_STATE})
     while not _STOP.is_set():
         _STOP.wait(0.2)
     _finish(nonce)

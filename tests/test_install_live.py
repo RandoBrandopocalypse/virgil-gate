@@ -55,6 +55,7 @@ class LiveSinkhole(unittest.TestCase):
         self.assertEqual(body["status"], "STAGED")
         self.assertEqual(body["code"], "PASS")
         self.assertIs(body["sandbox"]["host_attested"], True)
+        self.assertEqual(body["sandbox"]["ipv6"], "on")
         self.assertIs(body["installed"], False)
         receipt = body["receipt"]
         self.assertIs(receipt["sandbox"]["host_attested"], True)
@@ -123,7 +124,20 @@ class LiveSinkhole(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
                 body = _blocked(str(path))
                 self.assertNotEqual(body.get("verdict"), "PASS", body)
-                self.assertIn(body.get("code"), {"NETWORK_ATTEMPT", "SINKHOLE_FAILED", "SANDBOX_EXIT"}, body)
+                self.assertEqual(body.get("code"), "NETWORK_ATTEMPT", body)
+
+    def test_a_slow_harmless_sample_stays_attested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "slow.py"
+            sample.write_text("import time\ntime.sleep(12)\nprint('ok')\n", encoding="utf-8")
+            proc = run("install", "check", "--artifact", str(sample), "--timeout", "20", "--compact")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        body = json.loads(proc.stdout)
+        self.assertEqual(body["status"], "STAGED")
+        self.assertEqual(body["code"], "PASS")
+        self.assertIs(body["sandbox"]["host_attested"], True)
+        self.assertEqual(body["sandbox"]["ipv6"], "on")
+        self.assertIs(body["receipt"]["sandbox"]["host_attested"], True)
 
 
 if __name__ == "__main__":

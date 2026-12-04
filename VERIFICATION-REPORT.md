@@ -32,8 +32,8 @@ Command: `python3 -W error::ResourceWarning -m unittest discover -s tests -t .`
 
 | Result | Count |
 |---|---|
-| Passed | 135 |
-| Skipped | 4 (2 sibling `source-check` checkout; 2 live Docker tests unless `VIRGIL_GATE_LIVE_DOCKER=1`) |
+| Passed | 138 |
+| Skipped | 5 (2 sibling `source-check` checkout; 3 live Docker tests unless `VIRGIL_GATE_LIVE_DOCKER=1`) |
 | Failed | 0 |
 
 `tests/test_install_regressions.py` reproduces the review exploits through the stock CLI and expects a block:
@@ -53,12 +53,12 @@ Command: `python3 -W error::ResourceWarning -m unittest discover -s tests -t .`
 
 The attacker is the artifact someone is about to install, and they can race the path (swap, symlink, hard link) and look for a way to write the checker's own report.
 
-The checker process does not hold the HMAC key in its environment or in memory while a sandbox child runs. Whoever holds the key can still sign a verdict after the fact. A plugin you opt into is code on this machine. The invoking shell may still have the key in its own environment; the sample's parent, the checker, does not. The Docker daemon and the two digest-pinned images are a trust boundary for an attested pass.
+The checker process does not hold the HMAC key in its environment or in memory while a sandbox child runs. Whoever holds the key can still sign a verdict after the fact. A plugin you opt into is code on this machine. The invoking shell may still have the key in its own environment; the sample's parent, the checker, does not. The Docker daemon and the two digest-pinned images are a trust boundary for an attested pass. An attested pass also means IPv6 was on and its packets were counted. A sandbox whose IPv6 stack is disabled or unreadable is recorded on the receipt and is not a pass.
 
 ## Known limits
 
 - An attested pass means the sinkhole logged no network attempt during the timeout, the sample exited 0, and the host scan was clean. It does not mean the file is safe. A sample that can tell it is being checked can do nothing and still pass.
-- Docker refuses `--dns` together with `--network=container`. The sinkhole writes `nameserver 127.0.0.1` and redirects TCP and UDP on IPv4 and IPv6. Anything else that is not loopback, including ICMP, hits a drop counter. The host runs `docker stop` before it reads the log, and a missing counter line, a missing flush line, or a nonzero counter is not a pass. IPv6 setup must succeed unless the kernel has `disable_ipv6=1`.
+- Docker refuses `--dns` together with `--network=container`. The sinkhole writes `nameserver 127.0.0.1` and redirects TCP and UDP on IPv4 and IPv6. Anything else that is not loopback, including ICMP, hits a drop counter. The host runs `docker stop` before it reads the log, and a missing counter line, a missing flush line, or a nonzero counter is not a pass. `dummy0` is set to `addrgenmode none` before it is brought up, so the kernel does not emit a router solicitation. The receipt records `sandbox.ipv6` as `on`, `disabled`, or `unobservable`. Only `on` can be attested. `disable_ipv6=1`, or a sysctl that cannot be read, is not a pass.
 - Prose in a note that is not a fenced block, an inline span, an indented code block, or the body of `SKILL.md` is not fully scanned. An indented block includes a CommonMark tab stop (one to three spaces and a tab). A zero-width character before the indent is stripped first. Three spaces of ordinary indent is still prose.
 - `--key-file` and `--key-fd` keep the key out of the shell environment. When either flag is present it is the only key, and an empty file or fd is an error instead of the environment key. If you still export it, that shell is an ancestor and this tool does not clear it. Windows does not re-exec.
 - The `/work` bind mount cannot take a tmpfs size cap. The host measures the tree during the run and kills the sample if it grows past the folder limit.

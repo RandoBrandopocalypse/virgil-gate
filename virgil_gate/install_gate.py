@@ -555,13 +555,13 @@ def check_install(
                 static=static,
                 obs=obs,
                 problems=problems,
-                sandbox_meta={
-                    "runner": active_name,
-                    "isolation": isolation,
-                    "ran": True,
-                    "monitor": obs.get("monitor", ""),
-                    "host_attested": bool(getattr(active, "host_attested", False)),
-                },
+                sandbox_meta=_sandbox_meta(
+                    active,
+                    runner=active_name,
+                    isolation=isolation,
+                    ran=True,
+                    monitor=str(obs.get("monitor", "")),
+                ),
                 as_of=as_of,
                 ttl_s=ttl_s,
                 hmac_key=materialize(),
@@ -573,6 +573,24 @@ def check_install(
     finally:
         if pinned is not None:
             pinned.cleanup()
+
+
+def _sandbox_meta(active: object, *, runner: str, isolation: str, ran: bool, monitor: str) -> dict:
+    """Copy the runner's attestation. IPv6 must be ``on`` or the run is not attested."""
+    ipv6 = getattr(active, "ipv6_state", None)
+    attested = bool(getattr(active, "host_attested", False))
+    if isinstance(ipv6, str) and ipv6 != "on":
+        attested = False
+    meta = {
+        "runner": runner,
+        "isolation": isolation,
+        "ran": ran,
+        "monitor": monitor,
+        "host_attested": attested,
+    }
+    if ipv6 in {"on", "disabled", "unobservable"}:
+        meta["ipv6"] = ipv6
+    return meta
 
 
 def _merge_host(raw: dict, pinned: PinnedArtifact) -> None:
@@ -714,6 +732,8 @@ def verify_install(
     if require_container and isolation != "container":
         return _verify_result("BLOCKED", ["WEAK_SANDBOX"], as_of, artifact_sha=None)
     if sandbox.get("host_attested") is not True:
+        return _verify_result("BLOCKED", ["NOT_ATTESTED"], as_of, artifact_sha=None)
+    if "ipv6" in sandbox and sandbox.get("ipv6") != "on":
         return _verify_result("BLOCKED", ["NOT_ATTESTED"], as_of, artifact_sha=None)
     if isolation not in {"container", "external", "inert-inspect"}:
         return _verify_result("BLOCKED", ["ISOLATION_UNKNOWN"], as_of, artifact_sha=None)
@@ -892,6 +912,11 @@ def _finish(
             "host_attested": bool(sandbox_meta.get("host_attested")) and status == "STAGED",
             "created_files": [_redact(item) for item in created[:30]],
             "stdout_excerpt": _excerpt(obs, hmac_key),
+            **(
+                {"ipv6": sandbox_meta["ipv6"]}
+                if sandbox_meta.get("ipv6") in {"on", "disabled", "unobservable"}
+                else {}
+            ),
         },
         "requires_human_ack": status == "STAGED",
         "executed": False,
