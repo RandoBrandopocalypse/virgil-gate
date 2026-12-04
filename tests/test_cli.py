@@ -18,11 +18,17 @@ from virgil_gate import cli
 ENV = {"VIRGIL_GATE_HMAC_KEY": KEY.decode()}  # TEST-ONLY dummy key
 
 
-def call(*args, env=ENV):
-    buf = io.StringIO()
-    with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(buf):
-        code = cli.main(list(args))
-    return code, buf.getvalue()
+def call(*args, env=None):
+    merged = dict(os.environ)
+    merged.update(ENV if env is None else env)
+    proc = subprocess.run(
+        [sys.executable, "-m", "virgil_gate", *args],
+        cwd=ROOT,
+        env=merged,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode, proc.stdout
 
 
 def stage_args(contract="contract.valid.json", request="request.valid.json", *extra):
@@ -56,14 +62,12 @@ class ExitCodes(unittest.TestCase):
 
 class AsOf(unittest.TestCase):
     def test_default_is_current_utc_not_frozen(self):
-        # Pretend today is after the fixture's expiry: the default must notice (brief F01 / F06).
-        later = datetime(2027, 1, 1, tzinfo=timezone.utc)
-        with mock.patch.object(cli, "_utcnow", return_value=later):
-            code, out = call(*stage_args())
+        # An already-expired contract is refused by the real clock, not a frozen fixture time.
+        code, out = call(*stage_args("contract.expired.json", "request.valid.json"))
         self.assertEqual(code, 3)
         res = json.loads(out)
         self.assertEqual(res["code"], "CONTRACT_EXPIRED")
-        self.assertEqual(res["as_of"], "2027-01-01T00:00:00Z")
+        self.assertNotEqual(res["as_of"], "2026-11-29T03:00:00Z")
 
     def test_default_reads_real_clock(self):
         with tempfile.TemporaryDirectory() as d:

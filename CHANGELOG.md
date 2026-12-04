@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.0 (unreleased)
+- **Sandbox-before-install gate.** `virgil-gate install check` fingerprints a file or folder (sha256), runs static checks (pipe-to-shell, encoded commands, persistence, secrets), and detonates only inside a sandbox you choose. The default runner is a Docker container with no network. A weaker Python audit runner and an external plugin exist and stay off until you opt in. A pass only stages a signed HMAC receipt for a person. No verdict, a failed verdict, a hash mismatch, or a timeout is blocked. This tool never installs.
+- Skill folders are pinned as a canonical manifest. Zip and wheel members are scanned for path traversal and are not executed by the built-in runners. `examples/pre-install-hook.py` shows a check a person can run first.
+- **Fail closed on a forged sandbox report.** The sample runs as a child and does not receive the result file or the nonce. Shell is not executed. `check --as-of` must be within five minutes of now. `verify` uses the real clock, requires an ack and a container approval by default, and rejects a future or over-long receipt. Agent, IDE, and package config, extra Python files, and installer entrypoints are blocked. Receipt files are written with `mkstemp` and a symlink target is refused.
+- **The host audit runner is gone.** It ran untrusted code on the host and could read the HMAC key out of `/proc/<pid>/environ`, which `os.environ.pop` does not clear. The checker re-execs without the key and reads it from a pipe only after children exit. On Linux the process is not dumpable.
+- **Notes are not an approval.** `requirements*.txt` and `constraints*.txt` are package config. Command rules apply to fenced code, indented code (including a tab stop), and `SKILL.md`. A notes folder is `INERT_REVIEW` and the exit code is not 0.
+- An empty `--key-file` or `--key-fd` is an error. It does not fall back to `VIRGIL_GATE_HMAC_KEY`.
+- **Docker can stage a pass only with a host-read sinkhole log.** The sample shares the sinkhole network namespace. `verify` requires `sandbox.host_attested: true`. A clean log means no network attempt during the run, not that the file is safe. The receipt records whether IPv6 was `on`, `disabled`, or `unobservable`, and only `on` can pass. A container run that omits the state is `unobservable`. `addrgenmode none` is set only when IPv6 is on, so a disabled stack can still be recorded. A stage directory the sample made unwritable is deleted without replacing the verdict.
+
 ## v1.1.0 (unreleased, staged locally)
 - **Version aligned with the keymaker v1.1.0 release.** This is virgil-gate's first public release; v0.1.0 below was staged only and never published.
 - **Rename:** `action-gate` is now `virgil-gate` (package `virgil_gate`, console script `virgil-gate`, `VIRGIL_GATE_*` env vars; contract format `source-check.handoff/1`). Details under v0.1.0.

@@ -1,7 +1,7 @@
 [project]
 name = "virgil-gate"
-version = "1.1.0"
-description = "Stage-only safety gate for agent actions: signed contract first, halt on gaps, enforce limits, never execute."
+version = "1.2.0"
+description = "Stage-only safety gate for agent actions: signed contract first, halt on gaps, enforce limits, sandbox downloads before a human approves an install."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

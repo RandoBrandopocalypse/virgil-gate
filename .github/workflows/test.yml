@@ -28,3 +28,20 @@ jobs:
         run: |
           python scripts/make_fixtures.py
           git diff --exit-code fixtures/
+
+  live-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pull the sample image and build the sinkhole image
+        run: |
+          docker pull python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+          docker build -f docker/sinkhole.Dockerfile -t virgil-gate-sinkhole .
+          echo "VIRGIL_GATE_SINKHOLE_IMAGE=$(docker image inspect virgil-gate-sinkhole --format '{{.Id}}')" >> "$GITHUB_ENV"
+      - name: Harmless sample passes and network calls are blocked
+        env:
+          VIRGIL_GATE_LIVE_DOCKER: "1"
+        run: python -m unittest tests.test_install_live -v
