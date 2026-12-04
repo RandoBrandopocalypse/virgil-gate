@@ -12,6 +12,7 @@ import ctypes
 import errno
 import hashlib
 import os
+import shutil
 import stat
 import tempfile
 import time
@@ -81,17 +82,28 @@ class PinnedArtifact:
     _tmp: tempfile.TemporaryDirectory = field(repr=False)
 
     def cleanup(self) -> None:
-        last: PermissionError | None = None
-        # Windows can keep the stage directory locked after a timed-out child exits.
-        attempts = 40 if os.name == "nt" else 8
+        # Do not call TemporaryDirectory.cleanup(). On Python 3.10 its error
+        # handler calls itself, and a directory Windows still has open becomes
+        # a RecursionError instead of a retry.
+        path = self._tmp.name
+        last: OSError | None = None
+        attempts = 40 if os.name == "nt" else 4
         pause = 0.1 if os.name == "nt" else 0.05
         for _ in range(attempts):
+            if not os.path.exists(path):
+                last = None
+                break
             try:
-                self._tmp.cleanup()
-                return
-            except PermissionError as exc:
+                shutil.rmtree(path)
+            except OSError as exc:
                 last = exc
                 time.sleep(pause)
+                continue
+            last = None
+            break
+        finalizer = getattr(self._tmp, "_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
         if last is not None:
             raise last
 
