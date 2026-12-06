@@ -1,6 +1,6 @@
 # virgil-gate
 
-![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) ![Active development](https://img.shields.io/badge/development-active-blue) ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-green)
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) ![Active development](https://img.shields.io/badge/development-active-blue) ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-green)
 
 **A small, stage-only safety gate for AI agents.** Before an agent is allowed to *propose* doing something that matters (paying a deposit, approving a quote, placing an order), virgil-gate checks three things and then stops:
 
@@ -23,7 +23,7 @@ It replaces the archived `brokerage-tax-desk` prototype. It does no tax math and
 
 ## Quickstart (2 minutes)
 
-Needs Python 3.10+ and nothing else.
+Needs Python 3.12+ and nothing else.
 
 ```bash
 # The fixtures are signed with a published TEST-ONLY dummy key. Never use it for real.
