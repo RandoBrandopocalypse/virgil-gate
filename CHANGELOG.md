@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Raise minimum Python to 3.12; 3.10 reached end of life Oct 1, 2026.
+
 ## v1.2.0 (2026-12-03, on main, not yet tagged)
 - **Sandbox-before-install gate.** `virgil-gate install check` fingerprints a file or folder (sha256), runs static checks (pipe-to-shell, encoded commands, persistence, secrets), and detonates only inside a sandbox you choose. The default runner is a Docker container with no network. A weaker Python audit runner and an external plugin exist and stay off until you opt in. A pass only stages a signed HMAC receipt for a person. No verdict, a failed verdict, a hash mismatch, or a timeout is blocked. This tool never installs.
 - Skill folders are pinned as a canonical manifest. Zip and wheel members are scanned for path traversal and are not executed by the built-in runners. `examples/pre-install-hook.py` shows a check a person can run first.
