@@ -1,6 +1,6 @@
 # virgil-gate
 
-![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) ![Active development](https://img.shields.io/badge/development-active-blue) ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-green)
+![Status: Experimental](https://img.shields.io/badge/status-experimental-orange) ![Active development](https://img.shields.io/badge/development-active-blue) ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-green) [![test](https://github.com/RandoBrandopocalypse/virgil-gate/actions/workflows/test.yml/badge.svg)](https://github.com/RandoBrandopocalypse/virgil-gate/actions/workflows/test.yml) ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 **A small, stage-only safety gate for AI agents.** Before an agent is allowed to *propose* doing something that matters (paying a deposit, approving a quote, placing an order), virgil-gate checks three things and then stops:
 
@@ -194,4 +194,4 @@ tests/                      # unittest; no network
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
